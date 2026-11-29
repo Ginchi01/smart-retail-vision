@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # 只装纯函数测试需要的依赖：不装 torch，避免 CI 跑十几分钟
+      - name: 安装轻量依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest opencv-python-headless
+
+      - name: 纯函数单元测试
+        run: python -m pytest tests -q
+
+      # 语法级校验：所有源码能编译（不执行、不加载模型）
+      - name: 语法编译检查
+        run: python -m compileall -q app tools
+
+      - name: 检查特征维度与文档口径是否一致
+        run: |
+          python - <<'PY'
+          import re, pathlib, sys
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          expect = {"7552", "224", "0.65", "0.07", "93.3"}
+          missing = [k for k in expect if k not in readme]
+          if missing:
+              sys.exit("README 缺少现行口径关键字: %s" % missing)
+          print("README 口径关键字齐全:", sorted(expect))
+          PY
+
+  # 说明：端到端评测（463 件）需要权重与数据集，二者按 .gitignore 排除，
+  # 因此不在 CI 里跑。本地执行：
+  #   python tools\eval_pipeline.py --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07

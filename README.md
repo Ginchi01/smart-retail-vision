@@ -91,6 +91,8 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 │  ├─ smoke_test.py             端到端冒烟：识别 → 结算 → 订单，一条命令验链路
 │  └─ diag_mistakes.py          逐例打印错判原因
 ├─ runs/                        YOLO 训练输出（results.csv、混淆矩阵、批次可视化）
+├─ tests/                       纯函数单元测试（pytest，20 例，1.4 秒，不加载模型）
+├─ .github/workflows/ci.yml     CI：pytest + 语法编译 + README 口径一致性检查
 ├─ dataset/                     商品图、注册集、YOLO 数据集（可整目录替换成自己拍的）
 └─ docs/                        部署说明、接口文档、采集指南、检测模型说明、答辩要点
 ```
@@ -164,6 +166,8 @@ python tools\eval_pipeline.py --detector cv   --db-dir app/data --reuse --thresh
 
 > `--db-dir app/data` 必须配 `--reuse`；不带 `--reuse` 时脚本会拒绝执行，防止把生产库重建掉。
 
+> 复现留痕：2026-11-29 在停掉 exe 后（CPU 模式，避免和 4 GB 显存/内存抢资源）重跑默认口径，输出 `432 正确 / 串货 0 / 拒识 29 / 漏检 2 → 93.3%`，日志见 `logs\repro_20261129_0.65_0.07.log`。注意：**exe 开着时再跑评测容易撞 `WinError 1455 页面文件太小`**（torch 加载 DLL 失败），先把 exe 停掉再跑。
+
 ---
 
 ## 5. 已知边界（答辩时主动说，比被问出来强）
@@ -200,6 +204,23 @@ python tools\eval_pipeline.py --detector cv   --db-dir app/data --reuse --thresh
 python tools\smoke_test.py
 :: [PASS] 服务在线 · 28 个商品 · 224 条特征 → 识别全中 → 结算落库
 ```
+
+### 测试与 CI
+
+```bat
+python -m pytest tests -q          :: 20 passed，约 1.4 秒，不加载模型
+```
+
+| 层 | 覆盖什么 | 在哪跑 |
+|---|---|---|
+| 单元测试 `tests\test_core.py` | `align.letterbox` 的等比/白边/不越界、`upright_crop` 退化框、`FeatureDB.match` 的阈值 / 票数 / margin / 分级判据 / 空库、`TrackCache` 命中 | 每次 push（GitHub Actions） |
+| 语法编译 | `python -m compileall app tools` | CI |
+| 口径一致性 | 检查 README 里 7552 / 224 / 0.65 / 0.07 / 93.3 没被改回旧数字 | CI |
+| 端到端评测 | 463 件商品准确率/串货/拒识/漏检 | **只本地跑**（要权重和数据集） |
+
+CI 只覆盖“不依赖模型”的这一层，这是硬约束：权重与数据集按 `.gitignore` 排除，把 torch 装进 CI 会让流水线跑十几分钟，收益不划算。完整评测命令见 §4，输出会落到 `logs\`。
+
+仓库体积：约 11 MB / 164 个文件（权重、数据集、构建产物、调试录屏都不入库）。
 
 ---
 

@@ -1,0 +1,4 @@
+# 开发/测试依赖（CI 用这套；runtime 依赖见 requirements.txt）
+pytest>=8.0
+numpy>=1.24
+opencv-python-headless>=4.8
