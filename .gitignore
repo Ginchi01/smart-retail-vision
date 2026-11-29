@@ -7,7 +7,13 @@ dist/
 # 训练输出与数据集（体积大，按需单独分发）
 runs/
 dataset/
-android/
+# 安卓工程只忽略构建缓存、SDK 路径和生成出来的端侧资产，源码/布局/签名留在库里
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/
 android_assets_v2/
 android_assets/
 

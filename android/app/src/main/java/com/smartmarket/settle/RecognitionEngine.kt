@@ -1,0 +1,455 @@
+package com.smartmarket.settle
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.util.Log
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import org.json.JSONArray
+import java.io.ByteArrayOutputStream
+import java.nio.FloatBuffer
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/** 单个 SKU 商品信息 */
+data class Sku(val id: String, val name: String, val price: Double, val pack: String)
+
+/** 一条识别结果 */
+data class Hit(
+    val sku: Sku,
+    val score: Float,
+    val votes: Int,
+    val matched: Boolean,
+    val box: RectF,
+    val margin: Float = 0f
+)
+
+/**
+ * 端侧识别引擎：YOLOv8 检测（ONNX，含 NMS） + DenseNet121 特征图（ONNX） + 颜色直方图 + 余弦检索。
+ *
+ * 与电脑端 app/core 完全同源：
+ *  - 检测：letterbox 640、conf 0.30
+ *  - 裁切：bbox 外扩 4%，letterbox 到 384（白边 4%），不拉伸
+ *  - 特征 7552 维 = 1024 全局 + 6×1024（2×3 网格局部，权重 0.5）+ 384 HSV 直方图（权重 0.45）
+ *    先分块归一化再拼，TTA（原图 + 水平翻转）取平均
+ *  - 检索：top-5 投票，阈值 0.65；top1 必须领先 top2 ≥ 0.07，否则判未识别
+ *  - 后处理：同一件商品的重叠框去重（IoU≥0.25 或包含度≥0.8 只留已识别/高分那框）
+ */
+class RecognitionEngine(context: Context) {
+
+    companion object {
+        private const val TAG = "Engine"
+        const val THRESHOLD = 0.65f
+        const val MARGIN_MIN = 0.07f
+        const val YOLO_CONF = 0.30f
+        const val TOPK = 5
+        const val MIN_VOTES = 2
+        const val COLOR_WEIGHT = 0.45f
+        const val PATCH_WEIGHT = 0.5f
+        const val INPUT_SIZE = 384
+        const val CROP_MARGIN = 0.04f
+        const val DIM_BASE = 1024            // 主干通道
+        const val GRID_H = 12                // 384 输入下特征图 12×12
+        const val GRID_W = 12
+        const val GRID_ROWS = 2              // 2×3 网格
+        const val GRID_COLS = 3
+        const val DIM_GLOBAL = DIM_BASE
+        const val DIM_PATCH = DIM_BASE * GRID_ROWS * GRID_COLS
+        const val DIM_SEM = DIM_GLOBAL + DIM_PATCH
+        const val DIM_TOTAL = DIM_SEM + 384
+        private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+        private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+    }
+
+    private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+    private val yolo: OrtSession
+    private val dense: OrtSession
+    val skus: List<Sku>
+    private val features: FloatArray   // rows x DIM_TOTAL
+    private val rowSku: List<String>
+    val rows: Int
+
+    init {
+        val opts = OrtSession.SessionOptions()
+        opts.setIntraOpNumThreads(max(2, Runtime.getRuntime().availableProcessors() / 2))
+        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        yolo = env.createSession(readAsset(context, "yolo_product_nms.onnx"), opts)
+        dense = env.createSession(readAsset(context, "densenet121_grid.onnx"), opts)
+
+        val arr = JSONArray(readAssetText(context, "skus.json"))
+        val list = ArrayList<Sku>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(Sku(o.optString("id"), o.optString("name"), o.optDouble("price", 0.0), o.optString("pack")))
+        }
+        skus = list
+
+        val raw = readAsset(context, "features.f32")
+        val fb = ByteArray2Float(raw)
+        rows = fb.capacity() / DIM_TOTAL
+        features = FloatArray(rows * DIM_TOTAL)
+        fb.get(features)
+
+        val rowArr = JSONArray(readAssetText(context, "rows.json"))
+        val ids = ArrayList<String>(rowArr.length())
+        for (i in 0 until rowArr.length()) ids.add(rowArr.getString(i))
+        rowSku = ids
+        Log.i(TAG, "加载完成：SKU=${skus.size} 特征行=$rows 维度=$DIM_TOTAL")
+    }
+
+    /** 识别一张图，返回命中列表（含未识别）与耗时 */
+    fun recognize(src: Bitmap): Pair<List<Hit>, Long> {
+        val t0 = System.currentTimeMillis()
+        val img = limitLongSide(src, 1600)
+        val boxes = detect(img)
+        if (boxes.isEmpty()) return Pair(emptyList(), System.currentTimeMillis() - t0)
+
+        val hits = ArrayList<Hit>(boxes.size)
+        for (b in boxes) {
+            val crop = cropAndLetterbox(img, b, CROP_MARGIN, INPUT_SIZE, 0.04f)
+            val emb = embed(crop)
+            crop.recycle()
+            val m = match(emb)
+            val sku = skus.firstOrNull { it.id == m.skuId } ?: skus.first()
+            val ok = if (m.votes >= MIN_VOTES) {
+                m.score >= THRESHOLD && m.margin >= MARGIN_MIN
+            } else {
+                m.score >= max(THRESHOLD, 0.80f) && m.margin >= MARGIN_MIN
+            }
+            hits.add(Hit(sku, m.score, m.votes, ok, b, m.margin))
+        }
+        return Pair(dedupe(hits), System.currentTimeMillis() - t0)
+    }
+
+    /** 同一件商品的重叠框只留一个：已识别优先，其次分数高 */
+    private fun dedupe(items: List<Hit>): List<Hit> {
+        val sorted = items.sortedWith(compareByDescending<Hit> { it.matched }.thenByDescending { it.score })
+        val keep = ArrayList<Hit>()
+        for (h in sorted) {
+            var dup = false
+            for (k in keep) {
+                val ia = inter(h.box, k.box)
+                if (ia <= 0f) continue
+                val aH = h.box.width() * h.box.height()
+                val aK = k.box.width() * k.box.height()
+                val iou = ia / max(1e-6f, aH + aK - ia)
+                if (iou >= 0.25f || ia / max(1e-6f, min(aH, aK)) >= 0.80f) {
+                    dup = true
+                    break
+                }
+            }
+            if (!dup) keep.add(h)
+        }
+        return keep
+    }
+
+    private fun inter(a: RectF, b: RectF): Float {
+        val x1 = max(a.left, b.left)
+        val y1 = max(a.top, b.top)
+        val x2 = min(a.right, b.right)
+        val y2 = min(a.bottom, b.bottom)
+        return max(0f, x2 - x1) * max(0f, y2 - y1)
+    }
+
+    // ---------------- 检测 ----------------
+
+    private fun detect(img: Bitmap): List<RectF> {
+        val size = 640
+        val w = img.width
+        val h = img.height
+        val s = min(size.toFloat() / w, size.toFloat() / h)
+        val nw = Math.round(w * s)
+        val nh = Math.round(h * s)
+        val ox = (size - nw) / 2
+        val oy = (size - nh) / 2
+
+        val lb = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(lb)
+        c.drawColor(Color.rgb(114, 114, 114))
+        val p = Paint(Paint.FILTER_BITMAP_FLAG)
+        c.drawBitmap(img, null, RectF(ox.toFloat(), oy.toFloat(), (ox + nw).toFloat(), (oy + nh).toFloat()), p)
+
+        val px = IntArray(size * size)
+        lb.getPixels(px, 0, size, 0, 0, size, size)
+        lb.recycle()
+        val buf = FloatBuffer.allocate(3 * size * size)
+        for (ch in 0..2) {
+            for (i in px.indices) {
+                val v = px[i]
+                val c0 = when (ch) {
+                    0 -> (v shr 16) and 0xFF
+                    1 -> (v shr 8) and 0xFF
+                    else -> v and 0xFF
+                }
+                buf.put(ch * size * size + i, c0 / 255f)
+            }
+        }
+        buf.rewind()
+        val tensor = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, size.toLong(), size.toLong()))
+        val res = yolo.run(mapOf("images" to tensor))
+        @Suppress("UNCHECKED_CAST")
+        val out = res[0].value as Array<Array<FloatArray>>   // [1][300][6]
+        tensor.close()
+        res.close()
+
+        val boxes = ArrayList<RectF>()
+        for (row in out[0]) {
+            val score = row[4]
+            if (score < YOLO_CONF) continue
+            var x1 = (row[0] - ox) / s
+            var y1 = (row[1] - oy) / s
+            var x2 = (row[2] - ox) / s
+            var y2 = (row[3] - oy) / s
+            x1 = x1.coerceIn(0f, w.toFloat()); x2 = x2.coerceIn(0f, w.toFloat())
+            y1 = y1.coerceIn(0f, h.toFloat()); y2 = y2.coerceIn(0f, h.toFloat())
+            if (x2 - x1 < 4 || y2 - y1 < 4) continue
+            boxes.add(RectF(x1, y1, x2, y2))
+        }
+        return boxes
+    }
+
+    // ---------------- 裁切 ----------------
+
+    private fun cropAndLetterbox(img: Bitmap, box: RectF, margin: Float, out: Int, padRatio: Float): Bitmap {
+        val px = (box.width() * margin)
+        val py = (box.height() * margin)
+        val x0 = (box.left - px).coerceAtLeast(0f)
+        val y0 = (box.top - py).coerceAtLeast(0f)
+        val x1 = (box.right + px).coerceAtMost(img.width.toFloat())
+        val y1 = (box.bottom + py).coerceAtMost(img.height.toFloat())
+        val cw = max(2, (x1 - x0).toInt())
+        val chh = max(2, (y1 - y0).toInt())
+        val crop = Bitmap.createBitmap(img, x0.toInt(), y0.toInt(), min(cw, img.width - x0.toInt()), min(chh, img.height - y0.toInt()))
+
+        val target = (out * (1 - 2 * padRatio)).toInt()
+        val sc = min(target.toFloat() / crop.width, target.toFloat() / crop.height)
+        val nw = max(1, Math.round(crop.width * sc))
+        val nh = max(1, Math.round(crop.height * sc))
+        val canvas = Bitmap.createBitmap(out, out, Bitmap.Config.ARGB_8888)
+        val c = Canvas(canvas)
+        c.drawColor(Color.WHITE)
+        val ox = (out - nw) / 2
+        val oy = (out - nh) / 2
+        c.drawBitmap(crop, null, RectF(ox.toFloat(), oy.toFloat(), (ox + nw).toFloat(), (oy + nh).toFloat()),
+            Paint(Paint.FILTER_BITMAP_FLAG))
+        if (crop !== img) crop.recycle()
+        return canvas
+    }
+
+    // ---------------- 特征 ----------------
+
+    private fun flipH(src: Bitmap): Bitmap {
+        val m = Matrix()
+        m.preScale(-1f, 1f)
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    private fun embed(crop: Bitmap): FloatArray {
+        val semA = semFeat(crop)
+        val flip = flipH(crop)
+        val semB = semFeat(flip)
+        flip.recycle()
+
+        // TTA：两路语义特征取平均再归一化
+        var s = 0.0
+        for (i in 0 until DIM_SEM) {
+            semA[i] = (semA[i] + semB[i]) * 0.5f
+            s += semA[i].toDouble() * semA[i]
+        }
+        val sn = sqrt(s) + 1e-8
+        for (i in 0 until DIM_SEM) semA[i] = (semA[i] / sn.toFloat())
+
+        // 颜色直方图（只对原图，与电脑端一致）
+        val hist = colorHist(crop)
+
+        val emb = FloatArray(DIM_TOTAL)
+        for (i in 0 until DIM_SEM) emb[i] = semA[i]
+        for (i in 0 until 384) emb[DIM_SEM + i] = COLOR_WEIGHT * hist[i]
+        var n2 = 0.0
+        for (i in emb.indices) n2 += emb[i].toDouble() * emb[i]
+        n2 = sqrt(n2) + 1e-8
+        for (i in emb.indices) emb[i] = (emb[i] / n2.toFloat())
+        return emb
+    }
+
+    /** 主干特征图 → 全局池化 + 2×3 网格局部特征（分块归一化后按权重拼接） */
+    private fun semFeat(bmp: Bitmap): FloatArray {
+        val n = INPUT_SIZE
+        val px = IntArray(n * n)
+        bmp.getPixels(px, 0, n, 0, 0, n, n)
+
+        val buf = FloatBuffer.allocate(3 * n * n)
+        for (ch in 0..2) {
+            for (i in px.indices) {
+                val v = px[i]
+                val c0 = when (ch) {
+                    0 -> (v shr 16) and 0xFF
+                    1 -> (v shr 8) and 0xFF
+                    else -> v and 0xFF
+                }
+                buf.put(ch * n * n + i, (c0 / 255f - MEAN[ch]) / STD[ch])
+            }
+        }
+        buf.rewind()
+        val tensor = OnnxTensor.createTensor(env, buf, longArrayOf(1, 3, n.toLong(), n.toLong()))
+        val res = dense.run(mapOf("input" to tensor))
+        @Suppress("UNCHECKED_CAST")
+        val fmap = res[0].value as Array<Array<Array<FloatArray>>>   // [1][1024][12][12]
+        tensor.close()
+        res.close()
+
+        val ch0 = fmap[0]
+        val sem = FloatArray(DIM_SEM)
+
+        // 1) 全局平均池化
+        for (c in 0 until DIM_BASE) {
+            var sum = 0f
+            val plane = ch0[c]
+            for (y in 0 until GRID_H) {
+                val row = plane[y]
+                for (x in 0 until GRID_W) sum += row[x]
+            }
+            sem[c] = sum / (GRID_H * GRID_W).toFloat()
+        }
+        l2norm(sem, 0, DIM_BASE)
+
+        // 2) 2×3 网格：每块先归一化，再乘权重
+        val bh = GRID_H / GRID_ROWS      // 6
+        val bw = GRID_W / GRID_COLS      // 4
+        for (p in 0 until GRID_ROWS * GRID_COLS) {
+            val off = DIM_GLOBAL + p * DIM_BASE
+            val by = (p / GRID_COLS) * bh
+            val bx = (p % GRID_COLS) * bw
+            for (c in 0 until DIM_BASE) {
+                var sum = 0f
+                val plane = ch0[c]
+                for (y in by until by + bh) {
+                    val row = plane[y]
+                    for (x in bx until bx + bw) sum += row[x]
+                }
+                sem[off + c] = sum / (bh * bw).toFloat()
+            }
+            l2norm(sem, off, DIM_BASE)
+            for (c in 0 until DIM_BASE) sem[off + c] *= PATCH_WEIGHT
+        }
+
+        l2norm(sem, 0, DIM_SEM)
+        return sem
+    }
+
+    private fun l2norm(a: FloatArray, off: Int, len: Int) {
+        var s = 0.0
+        for (i in off until off + len) s += a[i].toDouble() * a[i]
+        val n = sqrt(s) + 1e-8
+        for (i in off until off + len) a[i] = (a[i] / n.toFloat())
+    }
+
+    /** 中部 70% 区域的 HSV 6×8×8 直方图，L2 归一化（与 cv2.normalize 默认一致） */
+    private fun colorHist(bmp: Bitmap): FloatArray {
+        val n = INPUT_SIZE
+        val px = IntArray(n * n)
+        bmp.getPixels(px, 0, n, 0, 0, n, n)
+        val y0 = (n * 0.15).toInt()
+        val y1 = (n * 0.85).toInt()
+        val x0 = (n * 0.15).toInt()
+        val x1 = (n * 0.85).toInt()
+        val hist = FloatArray(384)
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                val v = px[y * n + x]
+                val r = (v shr 16) and 0xFF
+                val g = (v shr 8) and 0xFF
+                val b = v and 0xFF
+                val mx = max(r, max(g, b))
+                val mn = min(r, min(g, b))
+                val d = mx - mn
+                val s = if (mx == 0) 0f else 255f * d / mx
+                val vv = mx
+                var hh = 0f
+                if (d != 0) {
+                    hh = when (mx) {
+                        r -> 60f * ((g - b).toFloat() / d)
+                        g -> 60f * (2f + (b - r).toFloat() / d)
+                        else -> 60f * (4f + (r - g).toFloat() / d)
+                    }
+                    if (hh < 0f) hh += 360f
+                }
+                val oh = hh / 2f   // OpenCV H 范围 0~180
+                val hb = min(5, (oh / 30f).toInt())
+                val sb = min(7, (s / 32f).toInt())
+                val vb = min(7, (vv / 32f).toInt())
+                hist[(hb * 8 + sb) * 8 + vb] += 1f
+            }
+        }
+        var norm = 0.0
+        for (i in hist.indices) norm += hist[i].toDouble() * hist[i]
+        norm = sqrt(norm)
+        if (norm > 1e-8) for (i in hist.indices) hist[i] = (hist[i] / norm.toFloat())
+        return hist
+    }
+
+    // ---------------- 检索 ----------------
+
+    private data class Cand(val id: String, val votes: Int, val score: Float)
+    private data class Match(val skuId: String, val score: Float, val votes: Int, val margin: Float)
+
+    private fun match(q: FloatArray): Match {
+        val sims = FloatArray(rows)
+        for (r in 0 until rows) {
+            var dot = 0f
+            val off = r * DIM_TOTAL
+            for (i in 0 until DIM_TOTAL) dot += q[i] * features[off + i]
+            sims[r] = dot
+        }
+        val order = (0 until rows).sortedByDescending { sims[it] }.take(TOPK)
+        val agg = LinkedHashMap<String, IntArray>()
+        val best = LinkedHashMap<String, Float>()
+        for (r in order) {
+            val id = rowSku[r]
+            agg[id] = agg.getOrPut(id) { IntArray(1) }.also { it[0] += 1 }
+            best[id] = max(best[id] ?: 0f, sims[r])
+        }
+        val cands = agg.keys.map { Cand(it, agg[it]!![0], best[it] ?: 0f) }
+            .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.votes })
+        val top = cands.first()
+        val second = if (cands.size > 1) cands[1].score else 0f
+        return Match(top.id, top.score, top.votes, max(0f, top.score - second))
+    }
+
+    // ---------------- 工具 ----------------
+
+    private fun limitLongSide(src: Bitmap, maxSide: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val longSide = max(w, h)
+        if (longSide <= maxSide) return src
+        val sc = maxSide.toFloat() / longSide
+        return Bitmap.createScaledBitmap(src, (w * sc).toInt(), (h * sc).toInt(), true)
+    }
+
+    private fun readAsset(context: Context, name: String): ByteArray {
+        context.assets.open(name).use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun readAssetText(context: Context, name: String): String =
+        String(readAsset(context, name), Charsets.UTF_8)
+
+    private fun ByteArray2Float(bytes: ByteArray): FloatBuffer =
+        java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+}

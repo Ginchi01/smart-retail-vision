@@ -1,0 +1,2 @@
+-dontwarn ai.onnxruntime.**
+-keep class ai.onnxruntime.** { *; }

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">智慧商超结算</string>
+    <style name="Theme.SmartMarket" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#0F6B4F</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:statusBarColor">#0B4A38</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
