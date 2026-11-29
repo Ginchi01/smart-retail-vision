@@ -63,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var frameCount = 0
     private var lastFrame: Bitmap? = null
     private var lastHits: List<Hit> = emptyList()
+    private var pendingImg: String? = null
 
     private data class Track(
         var skuId: String, var box: RectF, var last: Long, var seen: Int,
@@ -80,6 +81,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        // 调试/批量评测入口：am start ... --es img /sdcard/.../x.jpg
+        pendingImg = intent?.getStringExtra("img")
 
         preview = findViewById(R.id.preview)
         resultImage = findViewById(R.id.resultImage)
@@ -123,6 +126,18 @@ class MainActivity : AppCompatActivity() {
                 status.text = "就绪：${e.skus.size} 个商品 / 样本库 ${store.rowCount} 条" +
                     "（资产 ${if (store.importedFromAssets) "224 已导入" else "沿用"}），加载 ${ms}ms"
                 renderCart()
+                pendingImg?.let { path ->
+                    pendingImg = null
+                    status.text = "外部图片模式：$path"
+                    io.execute {
+                        val bmp = if (path.startsWith("asset:")) {
+                            assets.open(path.removePrefix("asset:")).use { BitmapFactory.decodeStream(it) }
+                        } else {
+                            BitmapFactory.decodeFile(path)
+                        }
+                        if (bmp == null) runOnUiThread { status.text = "图片解码失败：$path" } else run(bmp)
+                    }
+                }
             }
         }
 
