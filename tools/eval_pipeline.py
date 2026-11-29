@@ -90,6 +90,11 @@ def main():
 
     test_dir = args.test_dir or os.path.join(ROOT, "dataset", args.split)
     meta_path = args.meta or os.path.join(test_dir, "labels.json")
+    if not args.test_dir:
+        print("[提示] 未指定 --test-dir，默认使用 %s" % os.path.relpath(test_dir, ROOT))
+        print("       若要复现 README 的 463 件口径，请传入 "
+              "--test-dir dataset\\yolo\\images\\test --meta dataset\\yolo\\meta.json")
+        print("       （小样本口径与大样本不可直接比较，别拿两者的百分比互相对照）")
     raw = json.load(open(meta_path, encoding="utf-8"))
     if isinstance(raw, dict):                      # yolo meta.json: {file: [{sku_id,bbox}]}
         in_dir = set(os.listdir(test_dir)) if os.path.isdir(test_dir) else set()

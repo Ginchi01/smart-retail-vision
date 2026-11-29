@@ -4,7 +4,7 @@
 
 > 现状：**已跑通并实测**。28 个真实商品 SKU（224 条注册特征，7552 维），检测环节用**自训 YOLOv8n 单类检测器**（1600 张合成训练图 + 200 张验证 + 36 张实拍，val mAP50 = 0.995），120 张场景图 / 463 件商品在**与线上完全一致的参数**（阈值 0.65、领先幅度 0.07、生产库 `app/data/smartmarket.db`）下实测 **单品准确率 93.3%、串货 0**；把领先幅度判据关掉，则是 1~2 件串货换 96.5%~98.7%。单张耗时 **0.25~0.49 s**（RTX 3050 Laptop）。
 >
-> 复现方式：`python tools\eval_pipeline.py --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07`——**直接评生产库**，不再另建 eval_db。之前 README 写的 98.1% 属于旧口径（1408 维特征、无领先幅度判据、23 SKU），当前代码已换成 7552 维 + margin，两者不可直接对比，详见 §4。
+> 复现方式：`python tools\eval_pipeline.py --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json`——**直接评生产库**，且**必须显式指定 `--test-dir`**：不指定时会退到 `dataset/test` 那套 21 张图 / 67 件商品的小样本（跑出来是 94.0%，口径与本节的 463 件不可比）。之前 README 写的 98.1% 属于旧口径（1408 维特征、无领先幅度判据、23 SKU），当前代码已换成 7552 维 + margin，两者不可直接对比，详见 §4。
 
 | 收银识别 | 商品库 |
 |---|---|
@@ -160,11 +160,14 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 python tools\train_yolo_v2.py
 python tools\rebuild_features_strip.py
 python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json
-python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.55 --margin-min 0      :: 旧口径，用来解释 98.7%
-python tools\eval_pipeline.py --detector cv   --db-dir app/data --reuse --threshold 0.72 --margin-min 0.07
+python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.55 --margin-min 0 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json      :: 旧口径，用来解释 98.7%
+python tools\eval_pipeline.py --detector cv   --db-dir app/data --reuse --threshold 0.72 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json
 ```
 
 > `--db-dir app/data` 必须配 `--reuse`；不带 `--reuse` 时脚本会拒绝执行，防止把生产库重建掉。
+>
+> **`--test-dir` / `--meta` 也建议每次显式写：** 不写时脚本退到 `dataset/test`（21 张图 / 67 件），
+> 指标口径与 463 件那套不可比，容易被误读成「数字对不上」。
 
 > 复现留痕：2026-11-29 在停掉 exe 后（CPU 模式，避免和 4 GB 显存/内存抢资源）重跑默认口径，输出 `432 正确 / 串货 0 / 拒识 29 / 漏检 2 → 93.3%`，日志见 `logs\repro_20261129_0.65_0.07.log`。注意：**exe 开着时再跑评测容易撞 `WinError 1455 页面文件太小`**（torch 加载 DLL 失败），先把 exe 停掉再跑。
 
