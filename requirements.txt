@@ -1,0 +1,29 @@
+# 智慧商超 AI 视觉结算 —— 运行依赖
+# 实测环境：Windows + Python 3.11 (Anaconda) + RTX 3050 4GB + CUDA 12.6
+# GPU 版本按 CUDA 装：pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+# Web 服务
+flask>=3.0
+
+# 深度学习 / 检测
+torch>=2.0
+torchvision>=0.15
+ultralytics>=8.0
+
+# 图像处理
+opencv-python>=4.8
+numpy>=1.24
+pillow>=10.0
+
+# 手机扫码用 HTTPS 自签证书
+cryptography>=41
+qrcode[pil]>=7.4
+
+# 导出 ONNX / 端侧校验时用（服务本身不依赖）
+onnx>=1.14
+onnxruntime>=1.17
+
+# 打包与自动化截图（可选）
+pyinstaller>=6.0
+playwright>=1.40
+requests>=2.28

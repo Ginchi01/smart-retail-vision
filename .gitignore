@@ -1,0 +1,53 @@
+# 构建产物
+build/
+dist/
+*.spec.bak
+*.exe
+
+# 训练输出与数据集（体积大，按需单独分发）
+runs/
+dataset/
+android/
+android_assets_v2/
+android_assets/
+
+# 模型权重（单独发或走 Git LFS）
+app/models/*.pt
+app/models/*.onnx
+app/models/*.pth
+**/*.pth
+**/*.pt
+app/models/hub/
+yolov8n.pt
+
+# 调试残留（录屏中间产物、截图草稿、帧序列）
+docs/demo/_raw/
+docs/demo/_raw_live/
+docs/demo/_dbg/
+docs/demo/frames*/
+docs/screenshots/_*
+*.webm
+
+# 运行时数据
+app/data/*.db
+app/data/*.db-wal
+app/data/*.db-shm
+app/data/covers/
+app/data/cert.pem
+app/data/key.pem
+logs/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

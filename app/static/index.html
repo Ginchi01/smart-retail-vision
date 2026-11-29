@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f7a4d">
+<title>智慧商超 · AI 收银台</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">智</span>
+    <div class="brand-txt">
+      <h1>智慧商超</h1>
+      <p>AI 视觉结算台</p>
+    </div>
+  </div>
+  <div class="status" id="status">
+    <span class="dot" id="dot"></span><span id="status-text">连接中…</span>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- ========== 收银 ========== -->
+  <section class="view" id="view-cashier">
+    <!-- 实时摄像头识别 -->
+    <div class="card live-card">
+      <div class="live-stage" id="live-stage">
+        <video id="live-video" playsinline muted autoplay></video>
+        <canvas id="live-overlay"></canvas>
+        <div class="live-cover" id="live-cover">
+          <div class="live-cover-txt" id="live-cover-txt">正在启动摄像头…</div>
+        </div>
+        <div class="live-badge" id="live-badge"><i></i>实时识别</div>
+      </div>
+      <div class="live-foot">
+        <span class="live-hint" id="live-hint">把商品依次放到镜头前，识别到即自动入单</span>
+        <span class="live-fps" id="live-fps">准备中…</span>
+      </div>
+    </div>
+
+    <!-- 手机当摄像头 -->
+    <div class="card phone-card hidden" id="phone-card">
+      <div class="card-head"><h2>手机当摄像头</h2><span class="pill">扫码即用</span></div>
+      <div class="phone-row">
+        <img id="phone-qr" alt="手机扫码">
+        <div class="phone-txt">
+          <p>手机与电脑连同一个 WiFi，扫码打开网页，允许摄像头即可。手机只负责拍，<strong>识别和计价都在电脑 GPU 上跑</strong>。</p>
+          <a id="phone-url" class="phone-url" target="_blank" rel="noopener"></a>
+          <p class="phone-tip">首次打开会提示“证书不受信任”，点「高级 → 继续前往」即可（局域网自签名证书）。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 备用：拍照 / 选图 -->
+    <div class="card upload-card compact">
+      <div class="dropzone small" id="dropzone">
+        <p class="muted">没有摄像头？也可以拍照或选一张图</p>
+        <div class="btnrow">
+          <label class="btn ghost sm">
+            <input type="file" accept="image/*" capture="environment" id="file-camera" hidden>拍照识别
+          </label>
+          <label class="btn ghost sm">
+            <input type="file" accept="image/*" id="file-album" hidden>从相册选
+          </label>
+        </div>
+      </div>
+
+      <div class="preview hidden" id="preview">
+        <img id="shot" alt="待识别图像">
+        <div class="scan" id="scan"></div>
+        <button class="close" id="btn-close-preview" aria-label="关闭">×</button>
+      </div>
+
+      <div class="statline" id="statline"></div>
+    </div>
+
+    <div class="empty-invite hidden" id="seed-box">
+      <p>商品库还是空的，先载入演示商品？</p>
+      <button class="btn primary" id="btn-seed">一键载入 8 个演示商品</button>
+    </div>
+
+    <div class="card result-card" id="result-card">
+      <div class="card-head">
+        <h2>本单商品</h2>
+        <div class="head-tools">
+          <span class="pill" id="result-sum"></span>
+          <button class="mini" id="btn-clear-cart">清空</button>
+        </div>
+      </div>
+      <ul class="item-list" id="item-list"></ul>
+      <div class="hint" id="result-empty">商品一进画面就会自动出现在这里，可逐件调整数量后结算。</div>
+    </div>
+  </section>
+
+  <!-- ========== 注册 ========== -->
+  <section class="view" id="view-register">
+    <div class="card">
+      <div class="card-head"><h2>商品注册</h2><span class="pill">多角度更准</span></div>
+      <p class="muted">同一个商品拍 5~10 张（不同角度/正反面）。系统用主干网络提取特征入向量库，无需重新训练模型。</p>
+
+      <div class="field">
+        <label for="reg-name">商品名称</label>
+        <input id="reg-name" placeholder="例如：乐事薯片(原味)">
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label for="reg-price">单价（元）</label>
+          <input id="reg-price" type="number" step="0.01" inputmode="decimal" placeholder="6.50">
+        </div>
+        <div class="field">
+          <label for="reg-pack">包装类别</label>
+          <select id="reg-pack">
+            <option>袋装</option><option>盒装</option><option>瓶装</option><option>罐装</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btnrow">
+        <label class="btn primary">
+          <input type="file" accept="image/*" capture="environment" id="reg-camera" hidden>拍一张
+        </label>
+        <label class="btn ghost">
+          <input type="file" accept="image/*" multiple id="reg-album" hidden>批量选择
+        </label>
+        <button class="btn ghost" id="btn-clear-gallery">清空</button>
+      </div>
+
+      <div class="gallery" id="gallery"></div>
+      <div class="gallery-tip muted" id="gallery-tip">已选 0 张</div>
+
+      <button class="btn primary wide" id="btn-register" disabled>提交注册</button>
+    </div>
+  </section>
+
+  <!-- ========== 商品 ========== -->
+  <section class="view" id="view-sku">
+    <div class="card">
+      <div class="card-head"><h2>商品库</h2><span class="pill" id="sku-count">0</span></div>
+      <ul class="sku-list" id="sku-list"></ul>
+    </div>
+  </section>
+
+  <!-- ========== 订单 ========== -->
+  <section class="view" id="view-orders">
+    <div class="card">
+      <div class="card-head"><h2>订单记录</h2><span class="pill" id="order-count">0</span></div>
+      <ul class="order-list" id="order-list"></ul>
+    </div>
+  </section>
+</main>
+
+<!-- 结算条 -->
+<div class="checkout-bar" id="checkout-bar">
+  <div class="sum">
+    <span class="muted">合计</span>
+    <strong id="total">¥0.00</strong>
+  </div>
+  <button class="btn primary" id="btn-checkout" disabled>结算</button>
+</div>
+
+<nav class="tabbar">
+  <button class="tab active" data-view="cashier">
+    <span class="ti">▣</span><span>收银</span>
+  </button>
+  <button class="tab" data-view="register">
+    <span class="ti">＋</span><span>注册</span>
+  </button>
+  <button class="tab" data-view="sku">
+    <span class="ti">☰</span><span>商品</span>
+  </button>
+  <button class="tab" data-view="orders">
+    <span class="ti">￥</span><span>订单</span>
+  </button>
+</nav>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal hidden" id="modal">
+  <div class="modal-box">
+    <div class="modal-icon">✓</div>
+    <h3 id="modal-title">结算成功</h3>
+    <p class="muted" id="modal-sub"></p>
+    <button class="btn primary wide" id="modal-close">完成</button>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

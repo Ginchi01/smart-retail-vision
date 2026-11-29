@@ -1,0 +1,237 @@
+# -*- coding: utf-8 -*-
+"""
+商品库 + 特征库 + 比对（PPT 第 5、6 节）
+
+- SKU 信息（名称/价格/包装类别/封面）存 SQLite，可与业务系统对接
+- 特征向量按 SKU 存多条（多角度注册），内存里维护矩阵做向量化余弦比对
+- 比对策略：全库余弦相似度 -> 每个 SKU 取最高分 -> top-m 特征投票 -> 阈值判定
+- 特征缓存：同一追踪目标（track_id）在时间窗内不重复查库（PPT"减小数据库查询次数"）
+"""
+import json
+import os
+import sqlite3
+import threading
+import time
+
+import numpy as np
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sku (
+  sku_id      TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  price       REAL NOT NULL DEFAULT 0,
+  pack        TEXT DEFAULT '',
+  barcode     TEXT DEFAULT '',
+  cover       TEXT DEFAULT '',
+  created_at  REAL NOT NULL,
+  updated_at  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feature (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  sku_id      TEXT NOT NULL,
+  vec         BLOB NOT NULL,
+  dim         INTEGER NOT NULL,
+  source      TEXT DEFAULT '',
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feature_sku ON feature(sku_id);
+CREATE TABLE IF NOT EXISTS orders (
+  order_id    TEXT PRIMARY KEY,
+  total       REAL NOT NULL,
+  payload     TEXT NOT NULL,
+  created_at  REAL NOT NULL
+);
+"""
+
+
+class FeatureDB:
+    def __init__(self, db_path, dim=None):
+        self.path = db_path
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+        self.dim = dim
+        self._mat = np.zeros((0, dim or 0), np.float32)
+        self._sku_of_row = []
+        self._reload()
+
+    # ---------- 基础 ----------
+    def _reload(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT sku_id, vec, dim FROM feature").fetchall()
+            if not rows:
+                self._mat = np.zeros((0, self.dim or 0), np.float32)
+                self._sku_of_row = []
+                return
+            dims = {r["dim"] for r in rows}
+            if len(dims) > 1:
+                raise RuntimeError("特征维度不一致，请重建特征库: %s" % dims)
+            dim = dims.pop()
+            self.dim = dim
+            mat = np.stack([np.frombuffer(r["vec"], dtype=np.float32) for r in rows])
+            mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
+            self._mat = mat.astype(np.float32)
+            self._sku_of_row = [r["sku_id"] for r in rows]
+
+    # ---------- SKU ----------
+    def upsert_sku(self, sku_id, name, price, pack="", barcode="", cover=""):
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sku(sku_id,name,price,pack,barcode,cover,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(sku_id) DO UPDATE SET name=excluded.name, price=excluded.price,"
+                " pack=excluded.pack, barcode=excluded.barcode,"
+                " cover=CASE WHEN excluded.cover='' THEN sku.cover ELSE excluded.cover END,"
+                " updated_at=excluded.updated_at",
+                (sku_id, name, float(price), pack, barcode, cover, now, now))
+            self._conn.commit()
+
+    def list_sku(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.*, (SELECT COUNT(*) FROM feature f WHERE f.sku_id=s.sku_id) AS n_feat"
+                " FROM sku s ORDER BY s.sku_id").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_sku(self, sku_id):
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM sku WHERE sku_id=?", (sku_id,)).fetchone()
+        return dict(r) if r else None
+
+    def delete_sku(self, sku_id):
+        with self._lock:
+            self._conn.execute("DELETE FROM feature WHERE sku_id=?", (sku_id,))
+            self._conn.execute("DELETE FROM sku WHERE sku_id=?", (sku_id,))
+            self._conn.commit()
+            self._reload()
+
+    # ---------- 特征 ----------
+    def add_feature(self, sku_id, vec, source=""):
+        vec = np.asarray(vec, np.float32).ravel()
+        vec = vec / (np.linalg.norm(vec) + 1e-8)
+        if self.dim is None:
+            self.dim = vec.size
+            self._mat = np.zeros((0, self.dim), np.float32)
+        if vec.size != self.dim:
+            raise ValueError("特征维度不匹配: 期望 %d 实际 %d" % (self.dim, vec.size))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO feature(sku_id,vec,dim,source,created_at) VALUES(?,?,?,?,?)",
+                (sku_id, vec.astype(np.float32).tobytes(), int(vec.size), source, time.time()))
+            self._conn.commit()
+            self._mat = np.vstack([self._mat, vec[None, :]])
+            self._sku_of_row.append(sku_id)
+        return True
+
+    def feature_count(self):
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM feature").fetchone()[0])
+
+    # ---------- 比对 ----------
+    def match(self, query, topk=5, threshold=0.65, min_votes=2, margin_min=0.07,
+              margin_high_score=1.0, margin_high=0.0):
+        """返回 {sku_id, name, score, votes, margin, candidates}；未通过阈值/领先幅度时 status='unknown'。
+
+        margin_min：top1 分数必须领先 top2 至少这么多，否则说明“几个 SKU 长得一样”，
+        宁可判 unknown 让用户确认，也不要把最像的那个直接入单。
+        margin_high_score / margin_high：如果 top1 分数已经很高（≥ margin_high_score），
+        可以放宽到 margin_high 的领先幅度就放行（默认关闭，需实测串货率后再开）。
+        """
+        q = np.asarray(query, np.float32).ravel()
+        q = q / (np.linalg.norm(q) + 1e-8)
+        with self._lock:
+            if self._mat.shape[0] == 0:
+                return {"status": "unknown", "reason": "特征库为空", "candidates": []}
+            sims = self._mat @ q                                  # (N,)
+            order = np.argsort(-sims)[: max(topk, 1)]
+            hits = [(self._sku_of_row[i], float(sims[i])) for i in order]
+
+        # top-m 投票：同一 SKU 在 top 命中里出现的次数
+        agg = {}
+        for sku_id, s in hits:
+            a = agg.setdefault(sku_id, {"sku_id": sku_id, "score": 0.0, "votes": 0, "sims": []})
+            a["votes"] += 1
+            a["sims"].append(s)
+            a["score"] = max(a["score"], s)
+        cands = sorted(agg.values(), key=lambda x: (-x["score"], -x["votes"]))
+        for c in cands:
+            meta = self.get_sku(c["sku_id"]) or {}
+            c["name"] = meta.get("name", c["sku_id"])
+            c["price"] = meta.get("price", 0)
+            c["pack"] = meta.get("pack", "")
+
+        best = cands[0]
+        second = cands[1]["score"] if len(cands) > 1 else 0.0
+        margin = best["score"] - second
+        passed = best["score"] >= threshold
+        if passed and margin_min > 0 and margin < margin_min:
+            # 分不出高下，不给结论；除非分数已经高到“基本确定是这件”
+            if not (best["score"] >= margin_high_score and margin >= margin_high):
+                passed = False
+        if min_votes > 1 and best["votes"] < min_votes:
+            # 只命中一次但分数很高时仍然接受（单商品近距离拍摄的常见情况）
+            passed = best["score"] >= max(threshold, 0.8) and margin >= margin_min
+        return {
+            "status": "matched" if passed else "unknown",
+            "sku_id": best["sku_id"],
+            "name": best["name"],
+            "price": best["price"],
+            "pack": best["pack"],
+            "score": round(best["score"], 4),
+            "margin": round(margin, 4),
+            "votes": best["votes"],
+            "candidates": [{**c, "score": round(c["score"], 4)} for c in cands[:3]],
+        }
+
+    # ---------- 订单 ----------
+    def save_order(self, order_id, total, payload):
+        with self._lock:
+            self._conn.execute("INSERT INTO orders(order_id,total,payload,created_at) VALUES(?,?,?,?)",
+                               (order_id, float(total), json.dumps(payload, ensure_ascii=False),
+                                time.time()))
+            self._conn.commit()
+
+    def list_orders(self, limit=20):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM orders ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d["payload"])
+            out.append(d)
+        return out
+
+
+class TrackCache:
+    """基于追踪 id 的特征缓存：同一目标的连续帧不重复查库（PPT 6.2）。"""
+
+    def __init__(self, ttl=2.0):
+        self.ttl = ttl
+        self._d = {}
+
+    def get(self, track_id, iou_fn=None, bbox=None):
+        if not track_id:
+            return None
+        item = self._d.get(track_id)
+        if not item:
+            return None
+        if time.time() - item["t"] > self.ttl:
+            self._d.pop(track_id, None)
+            return None
+        if bbox is not None and iou_fn is not None:
+            if iou_fn(item["bbox"], bbox) < 0.6:
+                return None
+        return item["result"]
+
+    def put(self, track_id, bbox, result):
+        if track_id:
+            self._d[track_id] = {"t": time.time(), "bbox": bbox, "result": result}
+
+    def clear(self):
+        self._d.clear()
