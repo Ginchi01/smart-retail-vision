@@ -42,7 +42,7 @@ data class Hit(
  *  - 检索：top-5 投票，阈值 0.65；top1 必须领先 top2 ≥ 0.07，否则判未识别
  *  - 后处理：同一件商品的重叠框去重（IoU≥0.25 或包含度≥0.8 只留已识别/高分那框）
  */
-class RecognitionEngine(context: Context) {
+class RecognitionEngine(context: Context, private val store: SampleStore) {
 
     companion object {
         private const val TAG = "Engine"
@@ -72,9 +72,7 @@ class RecognitionEngine(context: Context) {
     private val yolo: OrtSession
     private val dense: OrtSession
     val skus: List<Sku>
-    private val features: FloatArray   // rows x DIM_TOTAL
-    private val rowSku: List<String>
-    val rows: Int
+    val rows: Int get() = store.rowCount
 
     init {
         val opts = OrtSession.SessionOptions()
@@ -82,30 +80,12 @@ class RecognitionEngine(context: Context) {
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         yolo = env.createSession(readAsset(context, "yolo_product_nms.onnx"), opts)
         dense = env.createSession(readAsset(context, "densenet121_grid.onnx"), opts)
-
-        val arr = JSONArray(readAssetText(context, "skus.json"))
-        val list = ArrayList<Sku>()
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            list.add(Sku(o.optString("id"), o.optString("name"), o.optDouble("price", 0.0), o.optString("pack")))
-        }
-        skus = list
-
-        val raw = readAsset(context, "features.f32")
-        val fb = ByteArray2Float(raw)
-        rows = fb.capacity() / DIM_TOTAL
-        features = FloatArray(rows * DIM_TOTAL)
-        fb.get(features)
-
-        val rowArr = JSONArray(readAssetText(context, "rows.json"))
-        val ids = ArrayList<String>(rowArr.length())
-        for (i in 0 until rowArr.length()) ids.add(rowArr.getString(i))
-        rowSku = ids
+        skus = store.skus
         Log.i(TAG, "加载完成：SKU=${skus.size} 特征行=$rows 维度=$DIM_TOTAL")
     }
 
-    /** 识别一张图，返回命中列表（含未识别）与耗时 */
-    fun recognize(src: Bitmap): Pair<List<Hit>, Long> {
+    /** 识别一张图，返回命中列表（含未识别）与耗时；tta=false 时跳过水平翻转，实时模式用 */
+    fun recognize(src: Bitmap, tta: Boolean = true): Pair<List<Hit>, Long> {
         val t0 = System.currentTimeMillis()
         val img = limitLongSide(src, 1600)
         val boxes = detect(img)
@@ -114,7 +94,7 @@ class RecognitionEngine(context: Context) {
         val hits = ArrayList<Hit>(boxes.size)
         for (b in boxes) {
             val crop = cropAndLetterbox(img, b, CROP_MARGIN, INPUT_SIZE, 0.04f)
-            val emb = embed(crop)
+            val emb = embed(crop, tta)
             crop.recycle()
             val m = match(emb)
             val sku = skus.firstOrNull { it.id == m.skuId } ?: skus.first()
@@ -127,6 +107,13 @@ class RecognitionEngine(context: Context) {
         }
         return Pair(dedupe(hits), System.currentTimeMillis() - t0)
     }
+
+    /** 实时帧：一张图一次，跳过 TTA，约省一半时间 */
+    fun recognizeRealtime(src: Bitmap): Pair<List<Hit>, Long> = recognize(src, tta = false)
+
+    /** 给「采集样本」用：按框裁出 384 图，并算它自己的特征 */
+    fun cropOf(src: Bitmap, box: RectF): Bitmap = cropAndLetterbox(limitLongSide(src, 1600), box, CROP_MARGIN, INPUT_SIZE, 0.04f)
+    fun embedOf(crop: Bitmap): FloatArray = embed(crop, false)
 
     /** 同一件商品的重叠框只留一个：已识别优先，其次分数高 */
     private fun dedupe(items: List<Hit>): List<Hit> {
@@ -251,18 +238,17 @@ class RecognitionEngine(context: Context) {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    private fun embed(crop: Bitmap): FloatArray {
+    private fun embed(crop: Bitmap, tta: Boolean): FloatArray {
         val semA = semFeat(crop)
-        val flip = flipH(crop)
-        val semB = semFeat(flip)
-        flip.recycle()
-
-        // TTA：两路语义特征取平均再归一化
-        var s = 0.0
-        for (i in 0 until DIM_SEM) {
-            semA[i] = (semA[i] + semB[i]) * 0.5f
-            s += semA[i].toDouble() * semA[i]
+        if (tta) {
+            val flip = flipH(crop)
+            val semB = semFeat(flip)
+            flip.recycle()
+            // TTA：两路语义特征取平均再归一化
+            for (i in 0 until DIM_SEM) semA[i] = (semA[i] + semB[i]) * 0.5f
         }
+        var s = 0.0
+        for (i in 0 until DIM_SEM) s += semA[i].toDouble() * semA[i]
         val sn = sqrt(s) + 1e-8
         for (i in 0 until DIM_SEM) semA[i] = (semA[i] / sn.toFloat())
 
@@ -401,18 +387,21 @@ class RecognitionEngine(context: Context) {
     private data class Match(val skuId: String, val score: Float, val votes: Int, val margin: Float)
 
     private fun match(q: FloatArray): Match {
-        val sims = FloatArray(rows)
-        for (r in 0 until rows) {
+        val n = store.rowCount
+        val mat = store.matrix
+        val ids = store.rowId
+        val sims = FloatArray(n)
+        for (r in 0 until n) {
             var dot = 0f
             val off = r * DIM_TOTAL
-            for (i in 0 until DIM_TOTAL) dot += q[i] * features[off + i]
+            for (i in 0 until DIM_TOTAL) dot += q[i] * mat[off + i]
             sims[r] = dot
         }
-        val order = (0 until rows).sortedByDescending { sims[it] }.take(TOPK)
+        val order = (0 until n).sortedByDescending { sims[it] }.take(TOPK)
         val agg = LinkedHashMap<String, IntArray>()
         val best = LinkedHashMap<String, Float>()
         for (r in order) {
-            val id = rowSku[r]
+            val id = ids[r]
             agg[id] = agg.getOrPut(id) { IntArray(1) }.also { it[0] += 1 }
             best[id] = max(best[id] ?: 0f, sims[r])
         }

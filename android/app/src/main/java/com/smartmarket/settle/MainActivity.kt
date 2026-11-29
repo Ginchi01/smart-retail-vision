@@ -10,21 +10,27 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.concurrent.Executors
 import kotlin.math.max
@@ -39,11 +45,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnGallery: Button
     private lateinit var btnRescan: Button
     private lateinit var btnSample: Button
+    private lateinit var swRealtime: Switch
+    private lateinit var btnLoop: Button
+    private lateinit var btnGrow: Button
 
     private var imageCapture: ImageCapture? = null
+    private var analysis: ImageAnalysis? = null
     private val io = Executors.newSingleThreadExecutor()
+    private lateinit var store: SampleStore
     private var engine: RecognitionEngine? = null
     private var busy = false
+
+    // 实时状态
+    @Volatile private var realtimeOn = false
+    @Volatile private var loopOn = false
+    @Volatile private var lastFrameTs = 0L
+    private var frameCount = 0
+    private var lastFrame: Bitmap? = null
+    private var lastHits: List<Hit> = emptyList()
+
+    private data class Track(
+        var skuId: String, var box: RectF, var last: Long, var seen: Int,
+        var added: Boolean, var name: String, var price: Double
+    )
+
+    private val tracks = ArrayList<Track>()
+    private val cartCount = LinkedHashMap<String, Int>()
+    private val cartSku = HashMap<String, Sku>()
 
     private val galleryLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) loadFromUri(uri)
@@ -61,24 +89,42 @@ class MainActivity : AppCompatActivity() {
         btnGallery = findViewById(R.id.btnGallery)
         btnRescan = findViewById(R.id.btnRescan)
         btnSample = findViewById(R.id.btnSample)
+        swRealtime = findViewById(R.id.swRealtime)
+        btnLoop = findViewById(R.id.btnLoop)
+        btnGrow = findViewById(R.id.btnGrow)
 
         btnShoot.setOnClickListener { takePhoto() }
         btnGallery.setOnClickListener { galleryLauncher.launch("image/*") }
         btnRescan.setOnClickListener { resetView() }
         btnSample.setOnClickListener { runSample() }
-
-        status.text = "正在加载模型（约 40MB）…"
-        io.execute {
-            val t0 = System.currentTimeMillis()
-            val e = RecognitionEngine(applicationContext)
-            val ms = System.currentTimeMillis() - t0
-            runOnUiThread {
-                engine = e
-                status.text = "就绪：${e.skus.size} 个商品 / ${e.rows} 条特征，模型加载 ${ms}ms"
-                btnShoot.isEnabled = true
+        btnGrow.setOnClickListener { grabSample() }
+        btnLoop.setOnClickListener { toggleLoop() }
+        swRealtime.setOnCheckedChangeListener { _, checked ->
+            realtimeOn = checked
+            if (checked) {
+                tracks.clear(); cartCount.clear(); cartSku.clear(); frameCount = 0
+                status.text = "实时识别已开：把商品一件件放进画面，同一件只记一次"
+            } else {
+                status.text = "实时识别已关"
             }
         }
         btnShoot.isEnabled = false
+
+        status.text = "正在加载样本库与模型（首次会导入 224 条特征）…"
+        io.execute {
+            val t0 = System.currentTimeMillis()
+            store = SampleStore(applicationContext)
+            store.ensureLoaded()
+            val e = RecognitionEngine(applicationContext, store)
+            val ms = System.currentTimeMillis() - t0
+            runOnUiThread {
+                engine = e
+                btnShoot.isEnabled = true
+                status.text = "就绪：${e.skus.size} 个商品 / 样本库 ${store.rowCount} 条" +
+                    "（资产 ${if (store.importedFromAssets) "224 已导入" else "沿用"}），加载 ${ms}ms"
+                renderCart()
+            }
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
@@ -92,7 +138,7 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == 10 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startCamera()
         } else {
-            status.text = "没有相机权限，可以用“相册选图”测试"
+            status.text = "没有相机权限，可以用“相册选图”或“实时识别+样图循环”测试"
         }
     }
 
@@ -106,14 +152,195 @@ class MainActivity : AppCompatActivity() {
             imageCapture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
+            analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+                .also { it.setAnalyzer(io) { img -> onFrame(img) } }
             try {
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase, imageCapture)
+                provider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA,
+                    previewUseCase, imageCapture, analysis
+                )
             } catch (e: Exception) {
-                status.text = "相机启动失败：${e.message}"
+                status.text = "相机启动失败：${e.message}（仍可用样图循环测试实时链路）"
             }
         }, ContextCompat.getMainExecutor(this))
     }
+
+    /** 摄像头连续帧：只在实时模式下、且距上一帧 ≥1.2s 才处理，其余直接丢弃 */
+    private fun onFrame(img: ImageProxy) {
+        if (!realtimeOn) { img.close(); return }
+        val now = System.currentTimeMillis()
+        if (now - lastFrameTs < 1200) { img.close(); return }
+        lastFrameTs = now
+        val bmp = try { img.toBitmap() } catch (e: Exception) { null } finally { img.close() }
+        if (bmp == null) return
+        processRealtimeFrame(bmp)
+    }
+
+    /** 一张实时帧：识别 → 轨迹去重 → 新确认的落库 → 画面框与列表 */
+    private fun processRealtimeFrame(bmp: Bitmap) {
+        val e = engine ?: return
+        val (hits, ms) = e.recognizeRealtime(bmp)
+        frameCount++
+        val confirmed = updateTracks(hits)
+        for (t in confirmed) {
+            store.addRecord(t.skuId, t.name, t.price, 0f, "realtime")
+            cartSku[t.skuId] = Sku(t.skuId, t.name, t.price, "")
+            cartCount[t.skuId] = (cartCount[t.skuId] ?: 0) + 1
+        }
+        val drawn = drawBoxesOn(bmp, tracks, hits)
+        runOnUiThread {
+            lastFrame = bmp
+            lastHits = hits
+            resultImage.setImageBitmap(drawn)
+            resultImage.visibility = View.VISIBLE
+            status.text = "实时第 $frameCount 帧：${hits.size} 件 / 已记 ${cartCount.values.sum()} 件 / ${ms}ms"
+            renderCart()
+        }
+    }
+
+    /** 轨迹：同一 SKU 且框重叠就沿用，连续看到 3 帧才算“确认入单”，之后不再重复记 */
+    private fun updateTracks(hits: List<Hit>): List<Track> {
+        val now = System.currentTimeMillis()
+        tracks.removeAll { now - it.last > 8000 }
+        val fresh = ArrayList<Track>()
+        for (h in hits) {
+            var best: Track? = null
+            var bestIou = 0.3f
+            for (t in tracks) {
+                if (t.skuId != h.sku.id) continue
+                val iou = iou(t.box, h.box)
+                if (iou > bestIou) { bestIou = iou; best = t }
+            }
+            if (best != null) {
+                best.box = h.box
+                best.last = now
+                best.seen += 1
+                if (!best.added && best.seen >= 3 && h.matched) { best.added = true; fresh.add(best) }
+            } else {
+                val t = Track(h.sku.id, RectF(h.box), now, 1, false, h.sku.name, h.sku.price)
+                tracks.add(t)
+                if (h.matched && t.seen >= 3) { t.added = true; fresh.add(t) }
+            }
+        }
+        return fresh
+    }
+
+    private fun iou(a: RectF, b: RectF): Float {
+        val x1 = max(a.left, b.left); val y1 = max(a.top, b.top)
+        val x2 = kotlin.math.min(a.right, b.right); val y2 = kotlin.math.min(a.bottom, b.bottom)
+        val ia = max(0f, x2 - x1) * max(0f, y2 - y1)
+        val ua = a.width() * a.height() + b.width() * b.height() - ia
+        return if (ua <= 0f) 0f else ia / ua
+    }
+
+    private fun drawBoxesOn(src: Bitmap, ts: List<Track>, hits: List<Hit>): Bitmap {
+        val out = src.copy(Bitmap.Config.ARGB_8888, true)
+        val c = Canvas(out)
+        val stroke = max(3f, out.width / 240f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = stroke }
+        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = max(20f, out.width / 34f); color = Color.WHITE
+        }
+        for (t in ts) {
+            p.color = if (t.added) Color.rgb(46, 204, 113) else Color.rgb(241, 196, 15)
+            c.drawRect(t.box, p)
+            c.drawText(if (t.added) "已记" else "…${t.seen}", t.box.left + stroke * 2, max(tp.textSize, t.box.top + tp.textSize), tp)
+        }
+        for (h in hits) {
+            if (!h.matched) {
+                p.color = Color.rgb(231, 76, 60)
+                c.drawRect(h.box, p)
+                c.drawText("?", h.box.left + stroke * 2, max(tp.textSize, h.box.bottom - stroke), tp)
+            }
+        }
+        return out
+    }
+
+    private fun renderCart() {
+        val sb = StringBuilder()
+        val (n, sum) = if (::store.isInitialized) store.todaySummary() else Pair(0, 0.0)
+        sb.append("今日已记：$n 件  ¥%.2f\n".format(sum))
+        if (cartCount.isEmpty()) {
+            sb.append("购物车空：把商品放进画面，稳定 3 帧自动入单\n")
+        } else {
+            var i = 0
+            for ((id, cnt) in cartCount) {
+                val sku = cartSku[id] ?: continue
+                i++
+                sb.append("%d. %s ×%d  ¥%.2f\n".format(i, sku.name, cnt, sku.price * cnt))
+            }
+            val total = cartCount.entries.sumOf { (id, c) -> (cartSku[id]?.price ?: 0.0) * c }
+            sb.append("合计 ¥%.2f ｜ 样本库 %d 条\n".format(total, if (::store.isInitialized) store.rowCount else 0))
+        }
+        resultText.text = sb.toString()
+    }
+
+    // ---------------- 采集样本（把当前这件记进本地库） ----------------
+
+    private fun grabSample() {
+        val e = engine ?: return
+        val bmp = lastFrame
+        val hits = lastHits
+        if (bmp == null || hits.isEmpty()) {
+            Toast.makeText(this, "先让画面里出现商品（实时识别开或点样图自检）", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val top = hits.maxByOrNull { it.score } ?: return
+        val names = e.skus.map { "${it.id} ${it.name} ¥${it.price}" }
+        AlertDialog.Builder(this)
+            .setTitle("把这件样本记到哪个 SKU？（当前最高分 %.2f）".format(top.score))
+            .setItems(names.toTypedArray()) { _, which ->
+                val sku = e.skus[which]
+                val box = RectF(top.box)
+                status.text = "正在提取特征并入库…"
+                io.execute {
+                    try {
+                        val crop = e.cropOf(bmp, box)
+                        val vec = e.embedOf(crop)
+                        val dir = File(filesDir, "samples").apply { mkdirs() }
+                        val f = File(dir, "${sku.id}_${System.currentTimeMillis()}.jpg")
+                        FileOutputStream(f).use { crop.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                        val total = store.addSample(sku.id, vec, f.absolutePath)
+                        runOnUiThread {
+                            status.text = "已入样本库：${sku.name}，现有 $total 条（该 SKU ${store.samplesOf(sku.id)} 条）"
+                            renderCart()
+                        }
+                    } catch (ex: Exception) {
+                        runOnUiThread { status.text = "入库失败：${ex.message}" }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------------- 样图循环（没有货也能验证实时链路） ----------------
+
+    private fun toggleLoop() {
+        loopOn = !loopOn
+        btnLoop.text = if (loopOn) "停止循环" else "循环测试"
+        if (!loopOn) return
+        realtimeOn = true
+        swRealtime.isChecked = true
+        io.execute {
+            val names = listOf("sample1.jpg", "sample2.jpg")
+            var k = 0
+            while (loopOn) {
+                val bmp = try {
+                    assets.open(names[k % names.size]).use { BitmapFactory.decodeStream(it) }
+                } catch (e: Exception) { null }
+                k++
+                if (bmp != null) processRealtimeFrame(bmp)
+                Thread.sleep(2500)
+            }
+        }
+    }
+
+    // ---------------- 原有单张模式 ----------------
 
     private fun takePhoto() {
         val ic = imageCapture ?: run {
@@ -127,10 +354,7 @@ class MainActivity : AppCompatActivity() {
         val opts = ImageCapture.OutputFileOptions.Builder(file).build()
         ic.takePicture(opts, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    decodeAndRun(file)
-                }
-
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) { decodeAndRun(file) }
                 override fun onError(exc: ImageCaptureException) {
                     busy = false
                     status.text = "拍照失败：${exc.message}"
@@ -166,7 +390,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 在后台线程里跑识别并回到 UI */
     private fun run(bmp: Bitmap) {
         val e = engine
         if (e == null) {
@@ -178,6 +401,8 @@ class MainActivity : AppCompatActivity() {
         val (hits, ms) = e.recognize(bmp)
         runOnUiThread {
             busy = false
+            lastFrame = bmp
+            lastHits = hits
             showResult(bmp, hits, ms)
         }
     }
@@ -198,40 +423,33 @@ class MainActivity : AppCompatActivity() {
         sb.append(String.format("合计：¥%.2f", total))
         resultText.text = sb.toString()
         status.text = "端侧完成：${hits.size} 件 / ${ms}ms"
-        drawBoxes(bmp, hits)
-    }
-
-    private fun drawBoxes(bmp: Bitmap, hits: List<Hit>) {
         val out = bmp.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(out)
         val stroke = max(4f, out.width / 220f)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = stroke
-        val tp = Paint(Paint.ANTI_ALIAS_FLAG)
-        tp.textSize = max(24f, out.width / 26f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = stroke }
+        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = max(24f, out.width / 26f); color = Color.WHITE }
         var n = 0
         for (h in hits) {
-            val ok = h.matched
-            p.color = if (ok) Color.rgb(46, 204, 113) else Color.rgb(231, 76, 60)
+            p.color = if (h.matched) Color.rgb(46, 204, 113) else Color.rgb(231, 76, 60)
             c.drawRect(h.box, p)
             n++
-            val label = if (ok) "$n" else "?"
-            tp.color = Color.WHITE
-            c.drawText(label, h.box.left + stroke * 2, max(tp.textSize + stroke, h.box.top + tp.textSize), tp)
+            c.drawText(if (h.matched) "$n" else "?", h.box.left + stroke * 2, max(tp.textSize + stroke, h.box.top + tp.textSize), tp)
         }
         resultImage.setImageBitmap(out)
-        resultImage.visibility = android.view.View.VISIBLE
+        resultImage.visibility = View.VISIBLE
     }
 
     private fun resetView() {
-        resultImage.visibility = android.view.View.GONE
+        resultImage.visibility = View.GONE
         resultImage.setImageDrawable(null)
         resultText.text = ""
-        status.text = "把商品放到画面里，按“拍照识别”"
+        tracks.clear()
+        cartCount.clear()
+        cartSku.clear()
+        frameCount = 0
+        status.text = "把商品放到画面里，按“拍照识别”，或打开“实时识别”"
     }
 
-    /** 用内置样图自检（不需要相机和商品，用于验证端侧模型是否正常） */
     private fun runSample() {
         if (busy) return
         busy = true
@@ -248,7 +466,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 按 EXIF 方向把照片摆正 */
     private fun decodeWithExif(stream: InputStream?, path: String?): Bitmap? {
         val opts = BitmapFactory.Options().apply { inSampleSize = 1 }
         var bmp = if (path != null) BitmapFactory.decodeFile(path, opts)
@@ -256,9 +473,7 @@ class MainActivity : AppCompatActivity() {
         if (bmp == null) return null
         val exif = try {
             if (path != null) ExifInterface(path) else null
-        } catch (e: Exception) {
-            null
-        }
+        } catch (e: Exception) { null }
         val deg = when (exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
             ExifInterface.ORIENTATION_ROTATE_90 -> 90
             ExifInterface.ORIENTATION_ROTATE_180 -> 180
@@ -276,6 +491,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        loopOn = false
         io.shutdown()
+        if (::store.isInitialized) store.close()
     }
 }
+
