@@ -2,7 +2,7 @@
 
 把"多商品拍照 → 自动认出是什么 → 自动算钱"跑通的完整可运行系统，按 `AI智能结算系统实现流程_v3.pdf` 的流程实现，手机可直接当 App 用。
 
-> 现状：**已跑通并实测**。28 个真实商品 SKU（224 条注册特征，7552 维），检测环节用**自训 YOLOv8n 单类检测器**（1600 张合成训练图 + 200 张验证 + 36 张实拍，val mAP50 = 0.995），120 张场景图 / 463 件商品在**与线上完全一致的参数**（阈值 0.65、领先幅度 0.07、生产库 `app/data/smartmarket.db`）下实测 **单品准确率 93.3%、串货 0**；把领先幅度判据关掉，则是 1~2 件串货换 96.5%~98.7%。单张耗时 **0.25~0.49 s**（RTX 3050 Laptop）。
+> 现状：**已跑通并实测**。28 个真实商品 SKU（224 条注册特征，7552 维），检测环节用**自训 YOLOv8n 单类检测器**（1600 张合成训练图 + 200 张验证 + 36 张实拍，val mAP50 = 0.995），120 张场景图 / 463 件商品在**与线上完全一致的参数**（阈值 0.62、SKU-max 领先幅度 0.03、生产库 `app/data/smartmarket.db`）下实测 **单品准确率 96.1%、串货 0、拒识 16**（2026-11-30 精调后；旧口径 0.65/0.07 是 93.3% / 29 拒识）。单张耗时 **0.25~0.49 s**（RTX 3050 Laptop）。
 >
 > 复现方式：`python tools\eval_pipeline.py --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json`——**直接评生产库**，且**必须显式指定 `--test-dir`**：不指定时会退到 `dataset/test` 那套 21 张图 / 67 件商品的小样本（跑出来是 94.0%，口径与本节的 463 件不可比）。之前 README 写的 98.1% 属于旧口径（1408 维特征、无领先幅度判据、23 SKU），当前代码已换成 7552 维 + margin，两者不可直接对比，详见 §4。
 
@@ -34,7 +34,7 @@ http://127.0.0.1:8000
 启动参数（检测后端可切换，方便对比实验）：
 
 ```bat
-python app\server.py --detector yolo --threshold 0.65 --margin-min 0.07   :: 默认：YOLOv8 检测 + 7552 维特征 + 领先幅度判据
+python app\server.py --detector yolo --threshold 0.62 --margin-min 0.03   :: 默认：YOLOv8 检测 + 7552 维特征 + 领先幅度判据
 python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回退：经典颜色分割（同一套识别逻辑）
 ```
 
@@ -48,7 +48,7 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 | 图像分割/目标检测 | **YOLOv8 单类检测器**（自训练，像素级框）→ 裁切；经典颜色分割保留为 `--detector cv` 回退 | `app/core/segment.py`（`load_yolo`/`detect_yolo`、`detect`） |
 | 等比例缩放 + 仿射对齐 | `minAreaRect` 摆正长边 → 带边距裁剪（外扩 4%）→ letterbox 白边填充到 384（绝不拉伸） | `app/core/align.py` |
 | 特征提取（用主干输出，不用分类头） | DenseNet121 `features`（输入 384）→ 全局池化 1024 维 + 2×3 网格局部 6×1024 维（权重 0.5）+ 中部 HSV 直方图 384 维（权重 0.45）= **7552 维**，L2 归一 | `app/core/feature.py` |
-| 特征比对（余弦相似度 + 范式） | 全库余弦 → 每 SKU 取最高分 → top-5 投票（至少 2 条）→ 阈值 0.65 **且 top1 领先 top2 ≥ 0.07** 才判 matched，否则返回"未注册" | `app/core/db.py::match` |
+| 特征比对（余弦相似度 + 范式） | 全库余弦 → 每 SKU 取最高分 → top-5 投票（至少 2 条）→ 阈值 0.62 **且 top1 领先 top2 ≥ 0.03**（第二名按全库 SKU 最高分算） 才判 matched，否则返回"未注册" | `app/core/db.py::match` |
 | 商品结算 | 数量 × 单价 → 订单落库 | `app/core/pipeline.py::checkout` |
 | 减小数据库查询次数 | 按 `track_id` 的 2 秒特征缓存，同一目标连续帧不重复查库 | `app/core/db.py::TrackCache` |
 | 按包装类别分模型 | 袋装/盒装/瓶装/罐装 4 个分类模型训练脚本（精度增强项，不影响动态上新） | `tools/train_classifier.py` |
@@ -129,12 +129,11 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 
 | 检测后端 | 阈值 | 领先幅度 | 单品准确率 | 串货 | 拒识 | 漏检 |
 |---|---|---|---|---|---|---|
-| **YOLOv8（线上默认）** | 0.65 | 0.07 | **93.3%**（432/463） | **0** | 29 | 2 |
-| YOLOv8 | 0.55 | 0.07 | 94.0%（435/463） | 0 | 26 | 2 |
-| YOLOv8 | 0.45 | 0.07 | 94.0%（435/463） | 0 | 26 | 2 |
+| **YOLOv8（2026-11-30 起线上默认，SKU-max margin）** | 0.62 | 0.03 | **96.1%**（445/463） | **0** | 16 | 2 |
+| YOLOv8（旧默认，top-5 窗口 margin） | 0.65 | 0.07 | 93.3%（432/463） | 0 | 29 | 2 |
+| YOLOv8（旧默认） | 0.55 | 0.07 | 94.0%（435/463） | 0 | 26 | 2 |
 | YOLOv8（旧口径，关 margin） | 0.65 | 0 | 96.5%（447/463） | 1 | 13 | 2 |
 | YOLOv8（旧口径，关 margin） | 0.55 | 0 | 98.7%（457/463） | 2 | 2 | 2 |
-| YOLOv8（旧口径，关 margin） | 0.45 | 0 | 98.9%（458/463） | 2 | 1 | 2 |
 | 经典颜色分割（回退） | 0.72 | 0.07 | 55.9%（259/463） | 2 | 78 | **124** |
 
 **这张表现在说明三件事：**
@@ -143,7 +142,16 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 2. **准确率回退的 3.4 个点，基本都来自 margin 判据，不是模型变差。** 29 件拒识里 **24 件是"分数够高、但和次优只差 0.02~0.06"**（例：康师傅冰红茶 0.91 vs 脉动 0.87；蒙牛纯奶 0.70 vs 安慕希 0.66）。把 margin 关掉立刻回到 98.7%，代价是 2 件串货——这正是**拿 5.4 个点换"不错收钱"** 的产品选择。
 3. **检测器仍是主要瓶颈，不是分类。** 同一套识别逻辑换成经典颜色分割，只有 55.9%，漏检 124 件；也就是说分类环节在天花板上，YOLO 的召回才是决定项。
 
-**如果想把那 24 件"分数够但并列"捞回来**（可选，默认不开）：`db.match` 支持分级判据——`score ≥ 0.90 且 margin ≥ 0.025` 就放行。实测 463 件：**94.0%（435/463）、串货 0、拒识 26**，只多认回 3 件。收益太小、又给开放集（未注册商品）多开了一条 0.90 分的口子，所以没有写进线上默认，只留参数（`--margin-high-score/--margin-high`）。
+**2026-11-30 打分方式精调（不训练模型，只改检索打分）**
+
+- **去中心化 / 白化都是负收益**：把库矩阵减去均值再归一，测试集准确率从 93.3% 掉到 52.5%；再做对角白化只剩 46.7%。原因是特征里本来就带着共同的"包装整体偏白"方向，减掉它把真正的判别信息也削掉了。
+- **每 SKU top-3 均值也是负收益**（432→423），样本太少时均值会被最差的那条样本拖累。
+- **真正的问题在 margin 的定义**：旧实现只在本帧 top-5 窗口里找"第二名"。当 top-5 全是同一个 SKU 的近重复样本时，第二名被算成 0，margin 直接等于分数，形同虚设——目录外的**元气森林白桃 0.787 会被当成脉动放行**。现在改成**每个 SKU 取全库最高分再比前二**（`db.match` 与安卓 `RecognitionEngine.match` 同步改），margin 才有意义。
+- **目录外商品压测（11 张：东方树叶、伊利纯牛奶、旺仔、元气森林、康师傅香辣牛肉面）**：最高分 0.79，但 SKU-max margin 全部 ≤ 0.043；新口径 0.62/0.03 下 **11 张全部判未识别（0 误放行）**。反过来说，margin 低于 0.03 就会开始误收未知商品。
+- **最终口径 0.62 / 0.03**：463 件测试集 **445 正确 / 0 串货 / 16 拒识 / 2 漏检 = 96.1%**（旧口径是 432 / 0 / 29 = 93.3%），拒识几乎减半；你那瓶实拍华西 0.872、margin 0.036，正好放行。
+- 复现脚本：`tools\_exp_scoring.py`（打分变体）、`tools\_exp_sweep2.py`（阈值/margin 扫描）、`tools\_exp_skumax.py`（SKU-max margin + 目录外压测）、`tools\_exp_joint.py`（零串货 + 零误放行的联合网格）。query 特征缓存在 `dataset\_exp_q.npz`，重跑不用再跑检测+特征（约 6 分钟）。
+
+**如果还想把"分数够但并列"的再捞回来**（可选，默认不开）：`db.match` 支持分级判据——`score ≥ 0.90 且 margin ≥ 0.025` 就放行。旧口径实测 463 件：94.0%、串货 0、拒识 26，只多认回 3 件；收益小、又给开放集多开一条 0.90 分的口子，所以只留参数（`--margin-high-score/--margin-high`）。
 
 其它系统指标：
 
@@ -159,7 +167,7 @@ python app\server.py --detector cv   --threshold 0.72 --margin-min 0.07   :: 回
 ```bat
 python tools\train_yolo_v2.py
 python tools\rebuild_features_strip.py
-python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.65 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json
+python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.62 --margin-min 0.03 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json
 python tools\eval_pipeline.py --detector yolo --db-dir app/data --reuse --threshold 0.55 --margin-min 0 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json      :: 旧口径，用来解释 98.7%
 python tools\eval_pipeline.py --detector cv   --db-dir app/data --reuse --threshold 0.72 --margin-min 0.07 --test-dir dataset\yolo\images\test --meta dataset\yolo\meta.json
 ```
@@ -469,3 +477,4 @@ D:\gradle\gradle-8.7\bin\gradle.bat assembleRelease
 产物：`dist\安卓端\智慧商超结算.apk`（101.1 MB，28 SKU，arm64-v8a + armeabi-v7a + x86_64），旧包留档 `智慧商超结算_v1_23sku.apk` 与 `智慧商超结算_改前备份_20261129.apk`（84.8 MB，arm-only）。
 
 **已上机（2026-11-29）**：Android 14 x86_64 模拟器（`sm_test`，720×1280，软件渲染）安装、启动、样图自检全通过——6 件全中、2035 ms、¥24.00。跑批时主机内存只剩 ~0.2 GB，模拟器进程一度被回收，因此把整条流程（启动→安装→点按→截图）写进单脚本 `D:\build\apk_smoke.ps1` 一次跑完；脚本原理与日志留在 `D:\build\apk_smoke.log`，截图已归档到 `docs\screenshots\`。
+

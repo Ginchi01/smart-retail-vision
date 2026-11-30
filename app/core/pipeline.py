@@ -18,8 +18,8 @@ BLUE = (230, 140, 60)
 
 
 class CheckoutPipeline:
-    def __init__(self, data_dir, models_dir=None, arch="densenet121", threshold=0.65,
-                 detector="cv", yolo_weights=None, yolo_conf=0.30, margin_min=0.07):
+    def __init__(self, data_dir, models_dir=None, arch="densenet121", threshold=0.62,
+                 detector="cv", yolo_weights=None, yolo_conf=0.30, margin_min=0.03):
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
         self.db = FeatureDB(os.path.join(data_dir, "smartmarket.db"))
@@ -191,3 +191,6 @@ class CheckoutPipeline:
                 r = self.register(sid, imgs, source="seed")
                 added += r["added"]
         return {"skus": len(meta), "features": added}
+
+
+

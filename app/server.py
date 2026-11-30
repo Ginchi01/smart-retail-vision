@@ -55,8 +55,8 @@ CFG = {
     "detector": "yolo",
     "yolo_weights": os.path.join(BASE, "models", "yolo_product.pt"),
     "yolo_conf": 0.30,
-    "threshold": 0.65,
-    "margin_min": 0.07,
+    "threshold": 0.62,
+    "margin_min": 0.03,
 }
 SSL_PORT = 0          # 0 表示未开 HTTPS；开了以后手机浏览器才能调用摄像头
 HTTP_PORT = 8000
@@ -417,8 +417,8 @@ def main():
     ap.add_argument("--ssl-port", type=int, default=8443,
                     help="手机 HTTPS 端口（手机浏览器只有 HTTPS 才允许调摄像头），0=关闭")
     ap.add_argument("--arch", default="densenet121")
-    ap.add_argument("--threshold", type=float, default=0.65)
-    ap.add_argument("--margin-min", type=float, default=0.07,
+    ap.add_argument("--threshold", type=float, default=0.62)
+    ap.add_argument("--margin-min", type=float, default=0.03,
                     help="top1 必须领先 top2 的分数，低于该值时判 unknown")
     ap.add_argument("--detector", default="yolo", choices=["yolo", "cv"],
                     help="检测后端：yolo=训练好的 YOLOv8 单类检测器；cv=经典颜色分割")
@@ -482,3 +482,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+

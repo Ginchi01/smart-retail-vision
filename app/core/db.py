@@ -133,7 +133,7 @@ class FeatureDB:
             return int(self._conn.execute("SELECT COUNT(*) FROM feature").fetchone()[0])
 
     # ---------- 比对 ----------
-    def match(self, query, topk=5, threshold=0.65, min_votes=2, margin_min=0.07,
+    def match(self, query, topk=5, threshold=0.62, min_votes=2, margin_min=0.03,
               margin_high_score=1.0, margin_high=0.0):
         """返回 {sku_id, name, score, votes, margin, candidates}；未通过阈值/领先幅度时 status='unknown'。
 
@@ -151,6 +151,16 @@ class FeatureDB:
             order = np.argsort(-sims)[: max(topk, 1)]
             hits = [(self._sku_of_row[i], float(sims[i])) for i in order]
 
+        # 每个 SKU 在「全库」里的最高分：不能只看 top-k 窗口，否则 top-k 被同一 SKU 占满时
+        # 第二名的分数会算成 0，margin 虚高，目录外商品（如元气森林 vs 脉动）会被直接放行。
+        with self._lock:
+            sku_max = {}
+            for i, s in enumerate(self._sku_of_row):
+                v = float(sims[i])
+                if v > sku_max.get(s, -1.0):
+                    sku_max[s] = v
+            full = sorted(sku_max.items(), key=lambda kv: -kv[1])
+
         # top-m 投票：同一 SKU 在 top 命中里出现的次数
         agg = {}
         for sku_id, s in hits:
@@ -158,6 +168,9 @@ class FeatureDB:
             a["votes"] += 1
             a["sims"].append(s)
             a["score"] = max(a["score"], s)
+        # 分数统一换成全库口径，避免窗口内算分和窗口外排名不一致
+        for a in agg.values():
+            a["score"] = sku_max.get(a["sku_id"], a["score"])
         cands = sorted(agg.values(), key=lambda x: (-x["score"], -x["votes"]))
         for c in cands:
             meta = self.get_sku(c["sku_id"]) or {}
@@ -166,7 +179,8 @@ class FeatureDB:
             c["pack"] = meta.get("pack", "")
 
         best = cands[0]
-        second = cands[1]["score"] if len(cands) > 1 else 0.0
+        # margin 用全库 SKU 排名算：top1 SKU 的最高分 - 第二 SKU 的最高分
+        second = full[1][1] if len(full) > 1 else 0.0
         margin = best["score"] - second
         passed = best["score"] >= threshold
         if passed and margin_min > 0 and margin < margin_min:
@@ -235,3 +249,5 @@ class TrackCache:
 
     def clear(self):
         self._d.clear()
+
+

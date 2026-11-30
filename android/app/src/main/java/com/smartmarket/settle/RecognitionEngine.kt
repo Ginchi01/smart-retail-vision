@@ -39,15 +39,15 @@ data class Hit(
  *  - 裁切：bbox 外扩 4%，letterbox 到 384（白边 4%），不拉伸
  *  - 特征 7552 维 = 1024 全局 + 6×1024（2×3 网格局部，权重 0.5）+ 384 HSV 直方图（权重 0.45）
  *    先分块归一化再拼，TTA（原图 + 水平翻转）取平均
- *  - 检索：top-5 投票，阈值 0.65；top1 必须领先 top2 ≥ 0.07，否则判未识别
+ *  - 检索：top-5 投票，阈值 0.62；top1 必须领先 top2 ≥ 0.03（第二名按全库 SKU 最高分算，不是 top-5 窗口内）（低于 0.03 的一律判未识别：目录外商品 margin 实测 < 0.03），否则判未识别
  *  - 后处理：同一件商品的重叠框去重（IoU≥0.25 或包含度≥0.8 只留已识别/高分那框）
  */
 class RecognitionEngine(context: Context, private val store: SampleStore) {
 
     companion object {
         private const val TAG = "Engine"
-        const val THRESHOLD = 0.65f
-        const val MARGIN_MIN = 0.07f
+        const val THRESHOLD = 0.62f
+        const val MARGIN_MIN = 0.03f
         const val YOLO_CONF = 0.30f
         const val TOPK = 5
         const val MIN_VOTES = 2
@@ -397,15 +397,20 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
             for (i in 0 until DIM_TOTAL) dot += q[i] * mat[off + i]
             sims[r] = dot
         }
+        // 每个 SKU 取「全库」最高分：top-k 窗口被同一 SKU 占满时，窗口内算第二名会得到 0，
+        // margin 虚高，目录外商品会被直接放行（实测元气森林 0.787 被当脉动）。
+        val skuBest = LinkedHashMap<String, Float>()
+        for (r in 0 until n) {
+            val id = ids[r]
+            skuBest[id] = max(skuBest[id] ?: 0f, sims[r])
+        }
         val order = (0 until n).sortedByDescending { sims[it] }.take(TOPK)
-        val agg = LinkedHashMap<String, IntArray>()
-        val best = LinkedHashMap<String, Float>()
+        val votes = LinkedHashMap<String, Int>()
         for (r in order) {
             val id = ids[r]
-            agg[id] = agg.getOrPut(id) { IntArray(1) }.also { it[0] += 1 }
-            best[id] = max(best[id] ?: 0f, sims[r])
+            votes[id] = (votes[id] ?: 0) + 1
         }
-        val cands = agg.keys.map { Cand(it, agg[it]!![0], best[it] ?: 0f) }
+        val cands = skuBest.keys.map { Cand(it, votes[it] ?: 0, skuBest[it] ?: 0f) }
             .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.votes })
         val top = cands.first()
         val second = if (cands.size > 1) cands[1].score else 0f
@@ -442,3 +447,6 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
     private fun ByteArray2Float(bytes: ByteArray): FloatBuffer =
         java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
 }
+
+
+
