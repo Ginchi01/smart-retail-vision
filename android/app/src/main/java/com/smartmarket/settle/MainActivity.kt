@@ -305,11 +305,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val top = hits.maxByOrNull { it.score } ?: return
-        val names = e.skus.map { "${it.id} ${it.name} ¥${it.price}" }
+        // 把当前分数最高的那件排到第一位：默认就选它，少了在 28 个 SKU 里翻找
+        val ordered = e.skus.sortedByDescending { it.id == top.sku.id }
+        val names = ordered.map { "${it.id} ${it.name} ¥${it.price}" }
         AlertDialog.Builder(this)
-            .setTitle("把这件样本记到哪个 SKU？（当前最高分 %.2f）".format(top.score))
+            .setTitle("把这件样本记到哪个 SKU？（当前最高分 %.2f → %s）".format(top.score, top.sku.name))
             .setItems(names.toTypedArray()) { _, which ->
-                val sku = e.skus[which]
+                val sku = ordered[which]
                 val box = RectF(top.box)
                 status.text = "正在提取特征并入库…"
                 io.execute {
@@ -319,9 +321,27 @@ class MainActivity : AppCompatActivity() {
                         val dir = File(filesDir, "samples").apply { mkdirs() }
                         val f = File(dir, "${sku.id}_${System.currentTimeMillis()}.jpg")
                         FileOutputStream(f).use { crop.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-                        val total = store.addSample(sku.id, vec, f.absolutePath)
+                        val r = store.addSample(sku.id, vec, f.absolutePath)
+                        if (r.status != "added" && r.status != "replaced") f.delete()
                         runOnUiThread {
-                            status.text = "已入样本库：${sku.name}，现有 $total 条（该 SKU ${store.samplesOf(sku.id)} 条）"
+                            val per = store.samplesOf(sku.id)
+                            when (r.status) {
+                                "duplicate" -> {
+                                    Toast.makeText(this, "这个角度已经有了（相似度 %.2f），换个角度再拍".format(r.sim), Toast.LENGTH_LONG).show()
+                                    status.text = "未入库：${sku.name} 已有同角度样本，现 $per 条"
+                                }
+                                "conflict" -> {
+                                    Toast.makeText(this, "这张更像 ${r.conflictSku}（%.2f），疑似点错商品，未入库".format(r.sim), Toast.LENGTH_LONG).show()
+                                    status.text = "未入库：与 ${r.conflictSku} 太像，请确认选对 SKU"
+                                }
+                                "replaced" -> {
+                                    Toast.makeText(this, "该商品已满 ${SampleStore.CAP_PER_SKU} 条，用这张替换了最重复的一张", Toast.LENGTH_LONG).show()
+                                    status.text = "已替换旧样本：${sku.name}，仍 $per 条（总数 ${r.total}）"
+                                }
+                                else -> {
+                                    status.text = "已入样本库：${sku.name}，该 SKU $per 条（总数 ${r.total}）"
+                                }
+                            }
                             renderCart()
                         }
                     } catch (ex: Exception) {

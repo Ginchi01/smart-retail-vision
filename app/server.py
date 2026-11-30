@@ -263,6 +263,8 @@ def register():
     if not r["ok"]:
         return _json_err(r.get("msg", "注册失败"))
     return jsonify({"ok": True, "sku_id": sku_id, "added": r["added"],
+                    "stat": r.get("stat"), "conflict_skus": r.get("conflict_skus", []),
+                    "per_sku": r.get("per_sku"),
                     "cover": r.get("cover"), "feature_count": p.db.feature_count()})
 
 

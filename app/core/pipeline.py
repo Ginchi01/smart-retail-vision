@@ -58,8 +58,14 @@ class CheckoutPipeline:
         if not crops:
             return {"ok": False, "msg": "没有可用图像", "added": 0}
         feats = self.ext.extract(crops)
+        stat = {"added": 0, "duplicate": 0, "replaced": 0, "conflict": 0}
+        conflicts = []
         for f in feats:
-            self.db.add_feature(sku_id, f, source=source)
+            r = self.db.add_feature(sku_id, f, source=source)
+            st = r.get("status", "added")
+            stat[st] = stat.get(st, 0) + 1
+            if st == "conflict":
+                conflicts.append(r.get("conflict_sku", "?"))
         # 首张作为封面，并回写 SKU 表（否则前端列表没有缩略图）
         cover = os.path.join(self.cover_dir, sku_id + ".jpg")
         cover_url = "/data/covers/" + sku_id + ".jpg"
@@ -70,7 +76,9 @@ class CheckoutPipeline:
         if meta:
             self.db.upsert_sku(sku_id, meta["name"], meta["price"], meta.get("pack", ""),
                                meta.get("barcode", ""), cover_url)
-        return {"ok": True, "added": len(crops), "cover": cover_url}
+        return {"ok": True, "added": stat["added"] + stat["replaced"], "cover": cover_url,
+                "stat": stat, "conflict_skus": sorted(set(conflicts)),
+                "per_sku": self.db.count_feature_of(sku_id)}
 
     # ---------------- 识别 ----------------
     def recognize(self, bgr, annotate=True, track_id=None, use_cache=True):

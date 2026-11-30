@@ -62,10 +62,11 @@ class FeatureDB:
     # ---------- 基础 ----------
     def _reload(self):
         with self._lock:
-            rows = self._conn.execute("SELECT sku_id, vec, dim FROM feature").fetchall()
+            rows = self._conn.execute("SELECT rowid AS rid, sku_id, vec, dim FROM feature").fetchall()
             if not rows:
                 self._mat = np.zeros((0, self.dim or 0), np.float32)
                 self._sku_of_row = []
+                self._row_ids = []
                 return
             dims = {r["dim"] for r in rows}
             if len(dims) > 1:
@@ -76,6 +77,7 @@ class FeatureDB:
             mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
             self._mat = mat.astype(np.float32)
             self._sku_of_row = [r["sku_id"] for r in rows]
+            self._row_ids = [int(r["rid"]) for r in rows]
 
     # ---------- SKU ----------
     def upsert_sku(self, sku_id, name, price, pack="", barcode="", cover=""):
@@ -111,7 +113,22 @@ class FeatureDB:
             self._reload()
 
     # ---------- 特征 ----------
-    def add_feature(self, sku_id, vec, source=""):
+    # 入库策略（2026-11-30 精调）：不是“来一张收一张”，否则同一角度堆到十几张后
+    # 该 SKU 的最高分被抬高，目录外商品也会被放进来。
+    ADD_CAP_PER_SKU = 12       # 每个 SKU 最多保留多少条（12 条已在离线实验里验证：0 误放行）
+    ADD_DUP_COS = 0.96         # 和已有样本几乎同一角度 → 不收
+    ADD_CONFLICT_COS = 0.96    # 和别的 SKU 像到 0.96 → 疑似标错，不收并提示
+
+    def add_feature(self, sku_id, vec, source="", cap=None, dup_cos=None,
+                    conflict_cos=None, force=False):
+        """入库并做质量控制，返回 {"status": added/duplicate/conflict/replaced, "sku_count", "total"}。
+
+        - duplicate：同一 SKU 已有几乎同角度的样本（cos ≥ dup_cos），跳过；
+        - conflict：最像的样本属于别的 SKU 且 cos ≥ conflict_cos，拒绝（多半是标错了）；
+        - replaced：该 SKU 已有 cap 条，用新样本替换掉其中“最冗余”的一条，保持多样性；
+        - added：正常追加。
+        force=True 时跳过所有检查，按老逻辑直接追加（导入数据集用）。
+        """
         vec = np.asarray(vec, np.float32).ravel()
         vec = vec / (np.linalg.norm(vec) + 1e-8)
         if self.dim is None:
@@ -119,18 +136,61 @@ class FeatureDB:
             self._mat = np.zeros((0, self.dim), np.float32)
         if vec.size != self.dim:
             raise ValueError("特征维度不匹配: 期望 %d 实际 %d" % (self.dim, vec.size))
+        cap = self.ADD_CAP_PER_SKU if cap is None else cap
+        dup_cos = self.ADD_DUP_COS if dup_cos is None else dup_cos
+        conflict_cos = self.ADD_CONFLICT_COS if conflict_cos is None else conflict_cos
+
         with self._lock:
-            self._conn.execute(
+            n = self._mat.shape[0]
+            same_idx = [i for i in range(n) if self._sku_of_row[i] == sku_id]
+            best_same = float((self._mat[same_idx] @ vec).max()) if same_idx else -1.0
+            if not force:
+                if best_same >= dup_cos:
+                    return {"status": "duplicate", "sku_count": len(same_idx),
+                            "total": n, "sim": round(best_same, 4)}
+                others = [i for i in range(n) if self._sku_of_row[i] != sku_id]
+                if others:
+                    sims = self._mat[others] @ vec
+                    j = int(np.argmax(sims))
+                    if float(sims[j]) >= conflict_cos:
+                        return {"status": "conflict", "sku_count": len(same_idx), "total": n,
+                                "sim": round(float(sims[j]), 4),
+                                "conflict_sku": self._sku_of_row[others[j]]}
+
+            blob = vec.astype(np.float32).tobytes()
+            if same_idx and len(same_idx) >= cap:
+                # 找“最冗余”的旧样本：它到同 SKU 其它样本的最大相似度最高 → 换掉它
+                sub = self._mat[same_idx]
+                sim = sub @ sub.T
+                np.fill_diagonal(sim, -1.0)
+                redundancy = sim.max(axis=1)
+                drop = same_idx[int(np.argmax(redundancy))]
+                self._conn.execute(
+                    "UPDATE feature SET vec=?, dim=?, source=?, created_at=? WHERE rowid=?",
+                    (blob, int(vec.size), source, time.time(), self._row_ids[drop]))
+                self._conn.commit()
+                self._mat[drop] = vec
+                return {"status": "replaced", "sku_count": len(same_idx), "total": n}
+
+            cur = self._conn.execute(
                 "INSERT INTO feature(sku_id,vec,dim,source,created_at) VALUES(?,?,?,?,?)",
-                (sku_id, vec.astype(np.float32).tobytes(), int(vec.size), source, time.time()))
+                (sku_id, blob, int(vec.size), source, time.time()))
             self._conn.commit()
             self._mat = np.vstack([self._mat, vec[None, :]])
             self._sku_of_row.append(sku_id)
-        return True
+            if not hasattr(self, "_row_ids"):
+                self._row_ids = []
+            self._row_ids.append(int(cur.lastrowid))
+            return {"status": "added", "sku_count": len(same_idx) + 1, "total": n + 1}
 
     def feature_count(self):
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM feature").fetchone()[0])
+
+    def count_feature_of(self, sku_id):
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) FROM feature WHERE sku_id=?", (sku_id,)).fetchone()[0])
 
     # ---------- 比对 ----------
     def match(self, query, topk=5, threshold=0.62, min_votes=2, margin_min=0.03,
