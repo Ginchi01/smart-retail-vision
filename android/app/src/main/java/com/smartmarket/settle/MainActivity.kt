@@ -67,7 +67,7 @@ class MainActivity : AppCompatActivity() {
 
     private data class Track(
         var skuId: String, var box: RectF, var last: Long, var seen: Int,
-        var added: Boolean, var name: String, var price: Double
+        var added: Boolean, var name: String, var price: Double, var best: Float
     )
 
     private val tracks = ArrayList<Track>()
@@ -218,16 +218,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 轨迹：同一 SKU 且框重叠就沿用，连续看到 3 帧才算“确认入单”，之后不再重复记 */
+    /**
+     * 轨迹：**只看框的位置重叠**（IoU≥0.45），不再要求前后帧 SKU 相同。
+     * 商品在同一位置连续拍到时，识别偶尔会抖成别的 SKU；按 SKU 分组会把它当成两件重复入单。
+     * 现在一件商品只有一条轨迹，轨迹里保留"分数最高的一帧"作为证据，连续看到 3 帧且有至少一次命中就确认。
+     */
     private fun updateTracks(hits: List<Hit>): List<Track> {
         val now = System.currentTimeMillis()
         tracks.removeAll { now - it.last > 8000 }
         val fresh = ArrayList<Track>()
         for (h in hits) {
             var best: Track? = null
-            var bestIou = 0.3f
+            var bestIou = 0.45f
             for (t in tracks) {
-                if (t.skuId != h.sku.id) continue
                 val iou = iou(t.box, h.box)
                 if (iou > bestIou) { bestIou = iou; best = t }
             }
@@ -235,11 +238,17 @@ class MainActivity : AppCompatActivity() {
                 best.box = h.box
                 best.last = now
                 best.seen += 1
-                if (!best.added && best.seen >= 3 && h.matched) { best.added = true; fresh.add(best) }
+                if (h.matched && h.score > best.best) {
+                    best.best = h.score
+                    best.skuId = h.sku.id
+                    best.name = h.sku.name
+                    best.price = h.sku.price
+                }
+                if (!best.added && best.seen >= 3 && best.best > 0f) { best.added = true; fresh.add(best) }
             } else {
-                val t = Track(h.sku.id, RectF(h.box), now, 1, false, h.sku.name, h.sku.price)
+                val t = Track(h.sku.id, RectF(h.box), now, 1, false, h.sku.name, h.sku.price,
+                    if (h.matched) h.score else 0f)
                 tracks.add(t)
-                if (h.matched && t.seen >= 3) { t.added = true; fresh.add(t) }
             }
         }
         return fresh
