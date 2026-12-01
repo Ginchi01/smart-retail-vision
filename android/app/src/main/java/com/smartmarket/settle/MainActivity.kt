@@ -116,9 +116,10 @@ class MainActivity : AppCompatActivity() {
         status.text = "正在加载样本库与模型（首次会导入 224 条特征）…"
         io.execute {
             val t0 = System.currentTimeMillis()
-            store = SampleStore(applicationContext)
+            store = SampleStore.get(applicationContext)
             store.ensureLoaded()
             val e = RecognitionEngine(applicationContext, store)
+            e.rebuildHead()          // 用现有样本训“同分决胜头”，约 1~2 秒，不阻塞识别
             val ms = System.currentTimeMillis() - t0
             runOnUiThread {
                 engine = e
@@ -323,6 +324,7 @@ class MainActivity : AppCompatActivity() {
                         FileOutputStream(f).use { crop.compress(Bitmap.CompressFormat.JPEG, 90, it) }
                         val r = store.addSample(sku.id, vec, f.absolutePath)
                         if (r.status != "added" && r.status != "replaced") f.delete()
+                        if (r.status == "added" || r.status == "replaced") e.rebuildHead()
                         runOnUiThread {
                             val per = store.samplesOf(sku.id)
                             when (r.status) {
@@ -528,7 +530,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         loopOn = false
         io.shutdown()
-        if (::store.isInitialized) store.close()
+        // 不关 SampleStore：它是进程内单例，Activity 重建后还要继续用；连接池随进程一起回收
     }
 }
 

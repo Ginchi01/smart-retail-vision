@@ -67,6 +67,8 @@ class FeatureDB:
                 self._mat = np.zeros((0, self.dim or 0), np.float32)
                 self._sku_of_row = []
                 self._row_ids = []
+                self._head_A = None
+                self._head_classes = None
                 return
             dims = {r["dim"] for r in rows}
             if len(dims) > 1:
@@ -78,6 +80,8 @@ class FeatureDB:
             self._mat = mat.astype(np.float32)
             self._sku_of_row = [r["sku_id"] for r in rows]
             self._row_ids = [int(r["rid"]) for r in rows]
+            self._head_A = None
+            self._head_classes = None
 
     # ---------- SKU ----------
     def upsert_sku(self, sku_id, name, price, pack="", barcode="", cover=""):
@@ -118,6 +122,13 @@ class FeatureDB:
     ADD_CAP_PER_SKU = 12       # 每个 SKU 最多保留多少条（12 条已在离线实验里验证：0 误放行）
     ADD_DUP_COS = 0.96         # 和已有样本几乎同一角度 → 不收
     ADD_CONFLICT_COS = 0.96    # 和别的 SKU 像到 0.96 → 疑似标错，不收并提示
+
+    # 同分决胜头（2026-12-01 强化）：用库里的样本训一个 one-hot 岭回归，只在 kNN 判不出时用
+    HEAD_LAMBDA = 1.0          # 岭回归系数（离线扫过 1/2/4，1 最稳）
+    HEAD_MIN_CONF = 0.20       # 头最高分下限（目录外商品实测 ≤0.211，正常商品 5% 分位 0.262）
+    HEAD_MIN_MARGIN = 0.08     # 头 top1-top2 下限（目录外商品实测 ≤0.044）
+    HEAD_MIN_SAMPLES = 3       # 该 SKU 少于 3 条样本时不信任头
+    HEAD_MIN_KNN = 0.45        # kNN 分数太低的样本不救（避免把噪声硬拗成商品）
 
     def add_feature(self, sku_id, vec, source="", cap=None, dup_cos=None,
                     conflict_cos=None, force=False):
@@ -170,6 +181,8 @@ class FeatureDB:
                     (blob, int(vec.size), source, time.time(), self._row_ids[drop]))
                 self._conn.commit()
                 self._mat[drop] = vec
+                self._head_A = None
+                self._head_classes = None
                 return {"status": "replaced", "sku_count": len(same_idx), "total": n}
 
             cur = self._conn.execute(
@@ -181,6 +194,8 @@ class FeatureDB:
             if not hasattr(self, "_row_ids"):
                 self._row_ids = []
             self._row_ids.append(int(cur.lastrowid))
+            self._head_A = None
+            self._head_classes = None
             return {"status": "added", "sku_count": len(same_idx) + 1, "total": n + 1}
 
     def feature_count(self):
@@ -191,6 +206,29 @@ class FeatureDB:
         with self._lock:
             return int(self._conn.execute(
                 "SELECT COUNT(*) FROM feature WHERE sku_id=?", (sku_id,)).fetchone()[0])
+
+    # ---------- 同分决胜头（线性分类器） ----------
+    def _ensure_head(self):
+        """用当前库矩阵训 one-hot 岭回归：A = (K + λI)^-1 Y，K 是样本间余弦 Gram。
+
+        预测时 scores = sims @ A，只需要“查询到每个库样本的余弦”，不用再算 7552 维矩阵乘，
+        端侧照抄这套流程即可（Android 里同样只做 sims @ A）。
+        """
+        if self._head_A is not None:
+            return self._head_A, self._head_classes
+        n = self._mat.shape[0]
+        if n < 2:
+            self._head_A, self._head_classes = None, None
+            return None, None
+        classes = sorted(set(self._sku_of_row))
+        Y = np.zeros((n, len(classes)), np.float64)
+        for i, s in enumerate(self._sku_of_row):
+            Y[i, classes.index(s)] = 1.0
+        K = self._mat.astype(np.float64) @ self._mat.astype(np.float64).T
+        A = np.linalg.solve(K + self.HEAD_LAMBDA * np.eye(n), Y)
+        self._head_A = A.astype(np.float32)
+        self._head_classes = classes
+        return self._head_A, self._head_classes
 
     # ---------- 比对 ----------
     def match(self, query, topk=5, threshold=0.62, min_votes=2, margin_min=0.03,
@@ -250,14 +288,36 @@ class FeatureDB:
         if min_votes > 1 and best["votes"] < min_votes:
             # 只命中一次但分数很高时仍然接受（单商品近距离拍摄的常见情况）
             passed = best["score"] >= max(threshold, 0.8) and margin >= margin_min
+
+        # ---- 同分决胜：kNN 判不出，但线性头非常肯定、且和 kNN 的第一名一致 → 放行 ----
+        via = "knn"
+        head_conf = head_margin = 0.0
+        if not passed and best["score"] >= self.HEAD_MIN_KNN:
+            A, classes = self._ensure_head()
+            if A is not None:
+                hs = sims @ A
+                o = np.argsort(-hs)
+                h_sku = classes[int(o[0])]
+                head_conf = float(hs[o[0]])
+                head_margin = float(hs[o[0]] - hs[o[1]])
+                sku_n = sum(1 for s in self._sku_of_row if s == best["sku_id"])
+                if (h_sku == best["sku_id"] and sku_n >= self.HEAD_MIN_SAMPLES
+                        and head_conf >= self.HEAD_MIN_CONF
+                        and head_margin >= self.HEAD_MIN_MARGIN):
+                    passed = True
+                    via = "head"
+
         return {
             "status": "matched" if passed else "unknown",
+            "via": via,
             "sku_id": best["sku_id"],
             "name": best["name"],
             "price": best["price"],
             "pack": best["pack"],
             "score": round(best["score"], 4),
             "margin": round(margin, 4),
+            "head_conf": round(head_conf, 4),
+            "head_margin": round(head_margin, 4),
             "votes": best["votes"],
             "candidates": [{**c, "score": round(c["score"], 4)} for c in cands[:3]],
         }

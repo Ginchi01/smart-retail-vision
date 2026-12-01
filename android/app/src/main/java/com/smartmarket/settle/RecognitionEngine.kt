@@ -51,6 +51,13 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
         const val YOLO_CONF = 0.30f
         const val TOPK = 5
         const val MIN_VOTES = 2
+        // 同分决胜头（2026-12-01 强化，与电脑端 app/core/db.py 同一套参数）
+        const val HEAD_MAX_ROWS = 400            // 行数太多手机上解方程太慢，超过就只走 kNN
+        const val HEAD_LAMBDA = 1.0
+        const val HEAD_MIN_CONF = 0.20f
+        const val HEAD_MIN_MARGIN = 0.08f
+        const val HEAD_MIN_SAMPLES = 3
+        const val HEAD_MIN_KNN = 0.45f
         const val COLOR_WEIGHT = 0.45f
         const val PATCH_WEIGHT = 0.5f
         const val INPUT_SIZE = 384
@@ -98,12 +105,7 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
             crop.recycle()
             val m = match(emb)
             val sku = skus.firstOrNull { it.id == m.skuId } ?: skus.first()
-            val ok = if (m.votes >= MIN_VOTES) {
-                m.score >= THRESHOLD && m.margin >= MARGIN_MIN
-            } else {
-                m.score >= max(THRESHOLD, 0.80f) && m.margin >= MARGIN_MIN
-            }
-            hits.add(Hit(sku, m.score, m.votes, ok, b, m.margin))
+            hits.add(Hit(sku, m.score, m.votes, m.passed, b, m.margin))
         }
         return Pair(dedupe(hits), System.currentTimeMillis() - t0)
     }
@@ -384,7 +386,86 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
     // ---------------- 检索 ----------------
 
     private data class Cand(val id: String, val votes: Int, val score: Float)
-    private data class Match(val skuId: String, val score: Float, val votes: Int, val margin: Float)
+    private data class Match(val skuId: String, val score: Float, val votes: Int,
+                             val margin: Float, val passed: Boolean, val via: String,
+                             val headConf: Float, val headMargin: Float)
+
+    // 决胜头：A = (K+λI)^-1 Y，K 是库内样本余弦 Gram；预测 scores = sims @ A
+    @Volatile private var headA: FloatArray? = null
+    @Volatile private var headClasses: List<String> = emptyList()
+    @Volatile private var headRows: Int = -1
+
+    /** 训练/刷新决胜头；样本增减后调用（在后台线程跑，1~2 秒） */
+    fun rebuildHead() {
+        val n = store.rowCount
+        if (n < 2 || n > HEAD_MAX_ROWS) {
+            headA = null; headRows = -1
+            return
+        }
+        val mat = store.matrix.copyOf()
+        val ids = ArrayList(store.rowId)
+        val classes = ids.distinct().sorted()
+        val K = DoubleArray(n * n)
+        for (i in 0 until n) {
+            val oi = i * DIM_TOTAL
+            for (j in 0..i) {
+                var dot = 0f
+                val oj = j * DIM_TOTAL
+                for (d in 0 until DIM_TOTAL) dot += mat[oi + d] * mat[oj + d]
+                K[i * n + j] = dot.toDouble()
+                K[j * n + i] = dot.toDouble()
+            }
+        }
+        val c = classes.size
+        val B = DoubleArray(n * c)
+        for (i in 0 until n) {
+            val k = classes.indexOf(ids[i])
+            if (k >= 0) B[i * c + k] = 1.0
+        }
+        for (i in 0 until n) K[i * n + i] += HEAD_LAMBDA
+        if (!cholSolve(K, n, B, c)) {
+            headA = null; headRows = -1
+            return
+        }
+        val A = FloatArray(n * c)
+        for (i in A.indices) A[i] = B[i].toFloat()
+        headA = A
+        headClasses = classes
+        headRows = n
+    }
+
+    /** Cholesky 解 (K+λI)X = B；B 按行存 n×cols，解回写 B。失败返回 false */
+    private fun cholSolve(K: DoubleArray, n: Int, B: DoubleArray, cols: Int): Boolean {
+        val L = DoubleArray(n * n)
+        for (i in 0 until n) {
+            for (j in 0..i) {
+                var s = K[i * n + j]
+                for (k in 0 until j) s -= L[i * n + k] * L[j * n + k]
+                if (i == j) {
+                    if (s <= 0.0) return false
+                    L[i * n + i] = Math.sqrt(s)
+                } else {
+                    L[i * n + j] = s / L[j * n + j]
+                }
+            }
+        }
+        for (col in 0 until cols) {
+            val y = DoubleArray(n)
+            for (i in 0 until n) {
+                var s = B[i * cols + col]
+                for (k in 0 until i) s -= L[i * n + k] * y[k]
+                y[i] = s / L[i * n + i]
+            }
+            val x = DoubleArray(n)
+            for (i in n - 1 downTo 0) {
+                var s = y[i]
+                for (k in i + 1 until n) s -= L[k * n + i] * x[k]
+                x[i] = s / L[i * n + i]
+            }
+            for (i in 0 until n) B[i * cols + col] = x[i]
+        }
+        return true
+    }
 
     private fun match(q: FloatArray): Match {
         val n = store.rowCount
@@ -414,7 +495,46 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
             .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.votes })
         val top = cands.first()
         val second = if (cands.size > 1) cands[1].score else 0f
-        return Match(top.id, top.score, top.votes, max(0f, top.score - second))
+        val margin = max(0f, top.score - second)
+        val passed = if (top.votes >= MIN_VOTES) {
+            top.score >= THRESHOLD && margin >= MARGIN_MIN
+        } else {
+            top.score >= max(THRESHOLD, 0.80f) && margin >= MARGIN_MIN
+        }
+
+        // 同分决胜：kNN 判不出，但线性头非常肯定、且与 kNN 第一名一致 → 放行
+        var ok = passed
+        var via = "knn"
+        var hConf = 0f
+        var hMargin = 0f
+        val A = headA
+        if (!ok && A != null && headRows == n && top.score >= HEAD_MIN_KNN) {
+            val classesList = headClasses
+            val c = classesList.size
+            val hs = FloatArray(c)
+            for (r in 0 until n) {
+                val s = sims[r]
+                val off = r * c
+                for (k in 0 until c) hs[k] += s * A[off + k]
+            }
+            var bi = 0
+            var bv = hs[0]
+            var si = -1
+            var sv = -2f
+            for (k in 1 until c) {
+                val v = hs[k]
+                if (v > bv) { si = bi; sv = bv; bi = k; bv = v } else if (v > sv) { sv = v; si = k }
+            }
+            hConf = bv
+            hMargin = if (si >= 0) bv - sv else 0f
+            val count = ids.count { it == top.id }
+            if (classesList[bi] == top.id && count >= HEAD_MIN_SAMPLES &&
+                hConf >= HEAD_MIN_CONF && hMargin >= HEAD_MIN_MARGIN) {
+                ok = true
+                via = "head"
+            }
+        }
+        return Match(top.id, top.score, top.votes, margin, ok, via, hConf, hMargin)
     }
 
     // ---------------- 工具 ----------------

@@ -23,6 +23,14 @@ class SampleStore(private val context: Context) : SQLiteOpenHelper(context, "sma
         const val CAP_PER_SKU = 12         // 每个 SKU 最多留 12 条：离线实测比堆到 40 条更稳，未知商品不会误放行
         const val DUP_COS = 0.96f          // 和已有样本像到 0.96 = 同一角度，不再收
         const val CONFLICT_COS = 0.96f     // 别的 SKU 像到 0.96 = 疑似标错，拒绝入库
+
+        /** 进程内单例：Activity 重建（旋转、从后台回来）时不能换一个新的 helper 把连接池关掉 */
+        @Volatile private var inst: SampleStore? = null
+
+        @Synchronized
+        fun get(context: Context): SampleStore {
+            return inst ?: SampleStore(context.applicationContext).also { inst = it }
+        }
     }
 
     /** 入库结果：status = added / duplicate / replaced / conflict */
