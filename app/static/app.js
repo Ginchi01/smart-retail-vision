@@ -89,6 +89,7 @@
     fpsTimer: 0,
     cooldown: 0,
     lastText: "",
+    emptyRun: 0,
   };
   const capCanvas = document.createElement("canvas");
 
@@ -102,7 +103,14 @@
     txt.textContent = "正在启动摄像头…";
     try {
       live.stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        // 取高一点：检测器会把整帧缩到 640，但商品裁剪块要从这一帧上取，
+        // 帧越小裁出来的商品越糊，特征就和库里的白底图对不上。
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 }, height: { ideal: 1080 },
+          // 手机端尽量别用数码变焦/超广角，边缘畸变会让包装变形
+          zoom: { ideal: 1 },
+        },
         audio: false,
       });
       const v = $("#live-video");
@@ -131,7 +139,7 @@
 
     live.busy = true;
     const w = v.videoWidth, h = v.videoHeight;
-    const scale = Math.min(1, 960 / Math.max(w, h));
+    const scale = Math.min(1, 1280 / Math.max(w, h));   // 与服务端 1280 上限对齐，不重复缩
     capCanvas.width = Math.round(w * scale);
     capCanvas.height = Math.round(h * scale);
     capCanvas.getContext("2d").drawImage(v, 0, 0, capCanvas.width, capCanvas.height);
@@ -150,11 +158,11 @@
         live.busy = false;
         setTimeout(loopDetect, 40);
       }
-    }, "image/jpeg", 0.72);
+    }, "image/jpeg", 0.85);
   }
 
   const TRACK_IOU = 0.3;
-  const TRACK_TTL = 1800;    // 目标消失多久后移除
+  const TRACK_TTL = 2600;    // 目标消失多久后移除（手抖漏一帧不该把轨迹丢掉重来）
   const TRACK_HITS = 3;      // 连续命中多少帧才入单，抗抖动
 
   function iou(a, b) {
@@ -196,10 +204,20 @@
   function onFrame(res, rtt) {
     live.frames++;
     const qtyNow = state.cart.reduce((s, c) => s + c.qty, 0);
-    live.lastText = "识别 " + res.elapsed + "s/帧 · 已入单 " + qtyNow + " 件";
+    // 连续几帧一个东西都没框出来时，直接告诉人怎么摆，比只显示“已入单 0 件”有用
+    live.emptyRun = (res.items || []).length ? 0 : (live.emptyRun || 0) + 1;
+    live.lastText = live.emptyRun >= 4
+      ? "没框到商品：拿近一点、包装正面朝上、避开逆光和反光"
+      : "识别 " + res.elapsed + "s/帧 · 已入单 " + qtyNow + " 件";
     refreshLiveFps();
     const now = performance.now();
     const used = new Set();
+
+    // 实时只认“自己够有把握”的：服务端会用决胜头（head/arbiter）在低分处补判，
+    // 单张拍照时那是好事，但实时画面糊、货在暗处时容易补成别的 SKU，
+    // 所以实时要求 kNN 原始分达到阈值，否则只画框提示“把握不足”，不进待确认。
+    const liveThr = (state.health && state.health.threshold) || 0.62;
+    const isSure = (x) => x && x.status === "matched" && (x.score || 0) >= liveThr;
 
     (res.items || []).forEach((it) => {
       let best = null, bestV = false;
@@ -208,7 +226,13 @@
         if (sameTarget(t.bbox, it.bbox)) { bestV = true; best = t; }
       });
       if (best) {
-        best.bbox = it.bbox; best.item = it; best.hits += 1; best.last = now;
+        best.bbox = it.bbox; best.hits += 1; best.last = now;
+        // 一帧清楚一帧糊：别让最后一帧覆盖前面的好结果，轨迹里留分数最高的那帧作证据
+        const prev = best.item;
+        if (!prev || (it.score || 0) > (prev.score || 0) ||
+            (it.status === "matched" && prev.status !== "matched")) {
+          best.item = it;
+        }
         used.add(best);
       } else {
         const t = { bbox: it.bbox, item: it, hits: 1, last: now, added: false };
@@ -227,18 +251,16 @@
     live.tracks = keep;
 
     let added = 0;
-    const matchedSkus = new Set((res.items || [])
-      .filter((i) => i.status === "matched").map((i) => i.sku_id));
-    const singleSku = matchedSkus.size === 1;
     live.recentAdded = live.recentAdded.filter((b) => now - b.t < 9000);
     live.tracks.forEach((t) => {
       if (now < live.cooldown) { t.added = true; return; }   // 结算后冷却，台面没拿走的商品不重复入单
-      if (!t.added && t.hits >= TRACK_HITS && t.item.status === "matched") {
-        // 实拍时检测器可能把一件商品切成几块：同 SKU 且框拼在一起就只算一件；
-        // 整幅画面只认出一个 SKU 时，也只算一件（避免一件商品被检出多个局部）
+      if (!t.added && t.hits >= TRACK_HITS && isSure(t.item)) {
+        // 只有“明显是同一件被切块/重复框”才并成一件：
+        // 框高度重叠（IoU>0.3），或同 SKU 且两块拼在一起。
+        // 原来“整幅只有一个 SKU 就只算一件”会把两瓶一样的饮料并掉，店里买两瓶是常事，去掉。
         const dup = DEDUP_FRAGMENT && live.recentAdded.some((b) =>
-          iou(b.bbox, t.bbox) > 0.12 ||
-          (b.sku === t.item.sku_id && (singleSku || splitOfSame(b.bbox, t.bbox))));
+          iou(b.bbox, t.bbox) > 0.30 ||
+          (b.sku === t.item.sku_id && splitOfSame(b.bbox, t.bbox)));
         if (dup) {
           t.added = true;
           return;
@@ -267,14 +289,16 @@
 
     live.tracks.filter((t) => t.hits >= 2).forEach((t) => {
       const [x0, y0, x1, y1] = t.bbox;
-      const ok = t.item.status === "matched";
-      const color = ok ? (t.added ? "#f5b942" : "#8fe3b6") : "#ff6b6b";
+      const thr = (state.health && state.health.threshold) || 0.62;
+      const weak = t.item.status === "matched" && (t.item.score || 0) < thr;
+      const ok = t.item.status === "matched" && !weak;
+      const color = weak ? "#f2994a" : (ok ? (t.added ? "#f5b942" : "#8fe3b6") : "#ff6b6b");
       ctx.lineWidth = Math.max(2, 4 * s);
       ctx.strokeStyle = color;
       ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
 
       const short = t.item.name && t.item.name.length > 10 ? t.item.name.slice(0, 10) + "…" : (t.item.name || "商品");
-      const label = ok ? (short + (t.added ? " 待确认" : " …")) : "未注册";
+      const label = weak ? "把握不足" : (ok ? (short + (t.added ? " 待确认" : " …")) : "未注册");
       ctx.font = "600 " + fs + "px 'Microsoft YaHei', sans-serif";
       const tw = ctx.measureText(label).width;
       const bh = fs + 9 * s;
@@ -709,5 +733,6 @@
   setInterval(loadHealth, 30000);
   startLive();                       // 打开即自动开摄像头
 
-  window.__sm = { live, state, switchView, startLive, clearCart };
+  window.__sm = { live, state, switchView, startLive, clearCart,
+                  onFrame, pending, queuePending, commitPending, dropPending };
 })();
