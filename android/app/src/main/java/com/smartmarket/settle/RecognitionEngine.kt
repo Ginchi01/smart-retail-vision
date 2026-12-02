@@ -58,6 +58,10 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
         const val HEAD_MIN_MARGIN = 0.08f
         const val HEAD_MIN_SAMPLES = 3
         const val HEAD_MIN_KNN = 0.45f
+        // 近邻并列仲裁：kNN 前两名几乎并列时，允许非常确定的头改判
+        const val HEAD_ARBITER_NEAR = 0.02f
+        const val HEAD_ARBITER_CONF = 0.22f
+        const val HEAD_ARBITER_MARGIN = 0.10f
         const val COLOR_WEIGHT = 0.45f
         const val PATCH_WEIGHT = 0.5f
         const val INPUT_SIZE = 384
@@ -502,11 +506,15 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
             top.score >= max(THRESHOLD, 0.80f) && margin >= MARGIN_MIN
         }
 
-        // 同分决胜：kNN 判不出，但线性头非常肯定、且与 kNN 第一名一致 → 放行
+        // 同分决胜：kNN 判不出，但线性头非常肯定 → 放行
+        //  (a) 头与 kNN 第一名一致 → via=head
+        //  (b) kNN 前两名几乎并列（同一件被两个近重复 SKU 拉扯）→ 采用头的改判，via=arbiter
         var ok = passed
         var via = "knn"
         var hConf = 0f
         var hMargin = 0f
+        var chosen = top
+        var chosenMargin = margin
         val A = headA
         if (!ok && A != null && headRows == n && top.score >= HEAD_MIN_KNN) {
             val classesList = headClasses
@@ -527,14 +535,28 @@ class RecognitionEngine(context: Context, private val store: SampleStore) {
             }
             hConf = bv
             hMargin = if (si >= 0) bv - sv else 0f
-            val count = ids.count { it == top.id }
-            if (classesList[bi] == top.id && count >= HEAD_MIN_SAMPLES &&
+            val hSku = classesList[bi]
+            val count = ids.count { it == hSku }
+            if (hSku == top.id && count >= HEAD_MIN_SAMPLES &&
                 hConf >= HEAD_MIN_CONF && hMargin >= HEAD_MIN_MARGIN) {
                 ok = true
                 via = "head"
+            } else {
+                // 近邻并列仲裁：头选的是 kNN 前两名之一，且两者分数几乎并列
+                val inTop2 = cands.size > 1 && (hSku == cands[0].id || hSku == cands[1].id)
+                val nearTie = top.score - (skuBest[hSku] ?: 0f) <= HEAD_ARBITER_NEAR
+                if (inTop2 && nearTie && count >= HEAD_MIN_SAMPLES &&
+                    hConf >= HEAD_ARBITER_CONF && hMargin >= HEAD_ARBITER_MARGIN) {
+                    val hScore = skuBest[hSku] ?: top.score
+                    val other = skuBest.filterKeys { it != hSku }.values.maxOrNull() ?: 0f
+                    chosen = Cand(hSku, votes[hSku] ?: 0, hScore)
+                    chosenMargin = max(0f, hScore - other)
+                    ok = true
+                    via = "arbiter"
+                }
             }
         }
-        return Match(top.id, top.score, top.votes, margin, ok, via, hConf, hMargin)
+        return Match(chosen.id, chosen.score, chosen.votes, chosenMargin, ok, via, hConf, hMargin)
     }
 
     // ---------------- 工具 ----------------

@@ -130,6 +130,12 @@ class FeatureDB:
     HEAD_MIN_SAMPLES = 3       # 该 SKU 少于 3 条样本时不信任头
     HEAD_MIN_KNN = 0.45        # kNN 分数太低的样本不救（避免把噪声硬拗成商品）
 
+    # 近邻并列仲裁（2026-12-02）：同一件商品被两个"近重复 SKU"同时拉高分时，kNN 的 margin 天然很小，
+    # 但头的结论往往是对的。只在 kNN 前两名几乎并列、且头非常确定时，允许头改判。
+    HEAD_ARBITER_NEAR = 0.02   # kNN 前两名分差 ≤ 这个值才算"几乎并列"
+    HEAD_ARBITER_CONF = 0.22   # 头最高分下限（目录外实测 ≤ 0.211）
+    HEAD_ARBITER_MARGIN = 0.10 # 头 top1-top2 下限（目录外实测 ≤ 0.057，留了接近一倍余量）
+
     def add_feature(self, sku_id, vec, source="", cap=None, dup_cos=None,
                     conflict_cos=None, force=False):
         """入库并做质量控制，返回 {"status": added/duplicate/conflict/replaced, "sku_count", "total"}。
@@ -289,9 +295,11 @@ class FeatureDB:
             # 只命中一次但分数很高时仍然接受（单商品近距离拍摄的常见情况）
             passed = best["score"] >= max(threshold, 0.8) and margin >= margin_min
 
-        # ---- 同分决胜：kNN 判不出，但线性头非常肯定、且和 kNN 的第一名一致 → 放行 ----
+        # ---- 同分决胜：kNN 判不出，但线性头非常肯定 → 放行 ----
+        # (a) 头与 kNN 第一名一致；(b) kNN 前两名几乎并列时，采用头的改判（近邻并列仲裁）
         via = "knn"
         head_conf = head_margin = 0.0
+        chosen = best
         if not passed and best["score"] >= self.HEAD_MIN_KNN:
             A, classes = self._ensure_head()
             if A is not None:
@@ -300,25 +308,41 @@ class FeatureDB:
                 h_sku = classes[int(o[0])]
                 head_conf = float(hs[o[0]])
                 head_margin = float(hs[o[0]] - hs[o[1]])
-                sku_n = sum(1 for s in self._sku_of_row if s == best["sku_id"])
-                if (h_sku == best["sku_id"] and sku_n >= self.HEAD_MIN_SAMPLES
-                        and head_conf >= self.HEAD_MIN_CONF
-                        and head_margin >= self.HEAD_MIN_MARGIN):
+                sku_n = sum(1 for s in self._sku_of_row if s == h_sku)
+                agree = (h_sku == best["sku_id"] and sku_n >= self.HEAD_MIN_SAMPLES
+                         and head_conf >= self.HEAD_MIN_CONF
+                         and head_margin >= self.HEAD_MIN_MARGIN)
+                top2 = [full[0][0], full[1][0]] if len(full) > 1 else [full[0][0]]
+                near_tie = best["score"] - sku_max.get(h_sku, 0.0) <= self.HEAD_ARBITER_NEAR
+                override = (h_sku in top2 and near_tie and sku_n >= self.HEAD_MIN_SAMPLES
+                            and head_conf >= self.HEAD_ARBITER_CONF
+                            and head_margin >= self.HEAD_ARBITER_MARGIN)
+                if agree:
                     passed = True
                     via = "head"
+                elif override:
+                    passed = True
+                    via = "arbiter"
+                    meta = self.get_sku(h_sku) or {}
+                    others = [v for k, v in sku_max.items() if k != h_sku]
+                    chosen = {"sku_id": h_sku, "name": meta.get("name", h_sku),
+                              "price": meta.get("price", 0), "pack": meta.get("pack", ""),
+                              "score": sku_max.get(h_sku, best["score"]),
+                              "votes": max(1, best["votes"])}
+                    margin = chosen["score"] - (max(others) if others else 0.0)
 
         return {
             "status": "matched" if passed else "unknown",
             "via": via,
-            "sku_id": best["sku_id"],
-            "name": best["name"],
-            "price": best["price"],
-            "pack": best["pack"],
-            "score": round(best["score"], 4),
+            "sku_id": chosen["sku_id"],
+            "name": chosen["name"],
+            "price": chosen["price"],
+            "pack": chosen["pack"],
+            "score": round(chosen["score"], 4),
             "margin": round(margin, 4),
             "head_conf": round(head_conf, 4),
             "head_margin": round(head_margin, 4),
-            "votes": best["votes"],
+            "votes": chosen["votes"],
             "candidates": [{**c, "score": round(c["score"], 4)} for c in cands[:3]],
         }
 
