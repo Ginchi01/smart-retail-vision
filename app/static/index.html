@@ -39,9 +39,23 @@
         <div class="live-badge" id="live-badge"><i></i>实时识别</div>
       </div>
       <div class="live-foot">
-        <span class="live-hint" id="live-hint">把商品依次放到镜头前，识别到即自动入单</span>
+        <span class="live-hint" id="live-hint">把商品放到镜头前，稳定 3 帧后进「待确认」，点确认才计入</span>
         <span class="live-fps" id="live-fps">准备中…</span>
       </div>
+    </div>
+
+    <!-- 待确认：识别到但还没计入 -->
+    <div class="card pending-card hidden" id="pending-card">
+      <div class="card-head">
+        <h2>待确认</h2>
+        <div class="head-tools">
+          <span class="pill" id="pending-sum"></span>
+          <button class="mini primary-mini" id="btn-pending-confirm">全部确认</button>
+          <button class="mini" id="btn-pending-drop">清空</button>
+        </div>
+      </div>
+      <ul class="item-list" id="pending-list"></ul>
+      <div class="hint">这些是已经识别稳定、但还没记账的商品。确认后才进「本单商品」。</div>
     </div>
 
     <!-- 手机当摄像头 -->

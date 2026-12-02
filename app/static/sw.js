@@ -1,5 +1,5 @@
 /* 智慧商超收银台 · 轻量离线缓存：静态资源优先走网络（保证更新即时生效），断网回落到缓存 */
-const CACHE = "smartmarket-v2";
+const CACHE = "smartmarket-v3";
 const ASSETS = [
   "/",
   "/static/style.css",

@@ -88,6 +88,7 @@
     t0: 0,
     fpsTimer: 0,
     cooldown: 0,
+    lastText: "",
   };
   const capCanvas = document.createElement("canvas");
 
@@ -195,7 +196,8 @@
   function onFrame(res, rtt) {
     live.frames++;
     const qtyNow = state.cart.reduce((s, c) => s + c.qty, 0);
-    $("#live-fps").textContent = "识别 " + res.elapsed + "s/帧 · 已入单 " + qtyNow + " 件";
+    live.lastText = "识别 " + res.elapsed + "s/帧 · 已入单 " + qtyNow + " 件";
+    refreshLiveFps();
     const now = performance.now();
     const used = new Set();
 
@@ -242,7 +244,7 @@
           return;
         }
         t.added = true;
-        addSku(t.item);
+        queuePending(t.item);
         live.recentAdded.push({ bbox: t.bbox, sku: t.item.sku_id, t: now });
         added++;
       }
@@ -266,13 +268,13 @@
     live.tracks.filter((t) => t.hits >= 2).forEach((t) => {
       const [x0, y0, x1, y1] = t.bbox;
       const ok = t.item.status === "matched";
-      const color = ok ? (t.added ? "#28c76f" : "#8fe3b6") : "#ff6b6b";
+      const color = ok ? (t.added ? "#f5b942" : "#8fe3b6") : "#ff6b6b";
       ctx.lineWidth = Math.max(2, 4 * s);
       ctx.strokeStyle = color;
       ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
 
       const short = t.item.name && t.item.name.length > 10 ? t.item.name.slice(0, 10) + "…" : (t.item.name || "商品");
-      const label = ok ? (short + (t.added ? " ✓" : " …")) : "未注册";
+      const label = ok ? (short + (t.added ? " 待确认" : " …")) : "未注册";
       ctx.font = "600 " + fs + "px 'Microsoft YaHei', sans-serif";
       const tw = ctx.measureText(label).width;
       const bh = fs + 9 * s;
@@ -281,7 +283,7 @@
       if (by + bh > cv.height) by = Math.max(0, y0 - bh - 5 * s);
       let bx = (x0 + x1) / 2 - (tw + 14 * s) / 2;
       bx = Math.max(2, Math.min(cv.width - tw - 16 * s, bx));
-      ctx.fillStyle = ok ? (t.added ? "rgba(20,140,82,.92)" : "rgba(22,120,86,.72)") : "rgba(200,60,60,.9)";
+      ctx.fillStyle = ok ? (t.added ? "rgba(200,140,20,.92)" : "rgba(22,120,86,.72)") : "rgba(200,60,60,.9)";
       ctx.fillRect(bx, by, tw + 14 * s, bh);
       ctx.fillStyle = "#fff";
       ctx.fillText(label, bx + 7 * s, by + fs + 1 * s);
@@ -294,6 +296,101 @@
     if (ex) ex.qty += 1;
     else state.cart.push({ sku_id: it.sku_id, name: it.name, price: it.price, qty: 1, thumb: it.cover || it.crop });
     renderCart();
+  }
+
+  /* ================= 待确认（识别到 ≠ 记账，人点确认才计入） ================= */
+  const pending = [];
+
+  function queuePending(it) {
+    const ex = pending.find((p) => p.sku_id === it.sku_id);
+    if (ex) {
+      ex.qty += 1;
+      ex.score = Math.max(ex.score || 0, it.score || 0);
+    } else {
+      pending.push({
+        sku_id: it.sku_id, name: it.name, price: it.price, qty: 1,
+        thumb: it.cover || it.crop, score: it.score || 0,
+      });
+    }
+    renderPending();
+  }
+
+  function pendingQty() { return pending.reduce((s, p) => s + p.qty, 0); }
+
+  function renderPending() {
+    const card = $("#pending-card"), ul = $("#pending-list");
+    if (!card) return;
+    const qty = pendingQty();
+    card.classList.toggle("hidden", qty === 0);
+    $("#pending-sum").textContent = qty
+      ? qty + " 件 · " + money(pending.reduce((s, p) => s + p.price * p.qty, 0))
+      : "";
+    ul.innerHTML = "";
+    pending.forEach((p) => {
+      const li = document.createElement("li");
+      li.className = "item";
+      li.innerHTML = '<img class="thumb" alt="">' +
+        '<div class="meta"><div class="name"></div><div class="sub"></div></div>' +
+        '<div class="tail"></div>';
+      if (p.thumb) $(".thumb", li).src = p.thumb;
+      $(".name", li).textContent = p.name;
+      $(".sub", li).textContent = p.sku_id + " · " + money(p.price) +
+        (p.score ? " · 分 " + Number(p.score).toFixed(2) : "");
+
+      const tail = $(".tail", li);
+      const pr = document.createElement("div");
+      pr.className = "price";
+      pr.textContent = money(p.price * p.qty);
+      tail.appendChild(pr);
+
+      const row = document.createElement("div");
+      row.className = "stepper";
+      const ok = document.createElement("button");
+      ok.textContent = "确认" + (p.qty > 1 ? "×" + p.qty : "");
+      ok.addEventListener("click", () => commitPending([p]));
+      const no = document.createElement("button");
+      no.textContent = "×";
+      no.addEventListener("click", () => dropPending(p));
+      row.appendChild(ok);
+      row.appendChild(no);
+      tail.appendChild(row);
+      ul.appendChild(li);
+    });
+    refreshLiveFps();
+  }
+
+  function commitPending(list) {
+    if (!list.length) return;
+    list.forEach((p) => {
+      const ex = state.cart.find((c) => c.sku_id === p.sku_id);
+      if (ex) ex.qty += p.qty;
+      else state.cart.push({ sku_id: p.sku_id, name: p.name, price: p.price, qty: p.qty, thumb: p.thumb });
+    });
+    list.forEach((p) => {
+      const i = pending.indexOf(p);
+      if (i >= 0) pending.splice(i, 1);
+    });
+    renderCart();
+    renderPending();
+    toast("已计入 " + list.reduce((s, p) => s + p.qty, 0) + " 件");
+  }
+
+  function dropPending(p) {
+    const i = pending.indexOf(p);
+    if (i >= 0) pending.splice(i, 1);
+    renderPending();
+  }
+
+  function clearPending(silent) {
+    pending.length = 0;
+    renderPending();
+    if (!silent) toast("已清空待确认，不计账");
+  }
+
+  function refreshLiveFps() {
+    const el = $("#live-fps");
+    if (!el || !live.lastText) return;
+    el.textContent = live.lastText + " · 待确认 " + pendingQty() + " 件";
   }
 
   function renderCart() {
@@ -354,6 +451,8 @@
   }
 
   $("#btn-clear-cart").addEventListener("click", () => clearCart(false));
+  $("#btn-pending-confirm").addEventListener("click", () => commitPending(pending.slice()));
+  $("#btn-pending-drop").addEventListener("click", () => clearPending(false));
 
   function syncCheckoutBar() {
     const show = state.view === "cashier" && state.cart.length > 0;
@@ -406,7 +505,7 @@
       const res = await api("/api/recognize", { method: "POST", body: fd });
       $("#shot").src = res.image;
       $("#scan").classList.add("hide");
-      (res.items || []).filter((i) => i.status === "matched").forEach((it) => addSku(it));
+      (res.items || []).filter((i) => i.status === "matched").forEach((it) => queuePending(it));
       $("#statline").textContent =
         "识别 " + res.count + " 件 · 命中 " + res.matched + " · 未知 " + res.unknown +
         " · 耗时 " + res.elapsed + "s";
@@ -443,6 +542,7 @@
       live.tracks = [];
       live.recentAdded = [];
       live.cooldown = performance.now() + 5000;
+      clearPending(true);
       renderCart();
       $("#preview").classList.add("hidden");
     } catch (e) {

@@ -206,6 +206,13 @@ body { padding-bottom: calc(64px + var(--safe-b)); }
   border: 1px solid #cfe0d6; background: #fff; color: var(--green); cursor: pointer; font-family: inherit;
 }
 .mini.danger { color: #c0392b; border-color: #f0cfca; }
+.mini.primary-mini { background: var(--green); color: #fff; border-color: var(--green); }
+/* 待确认：识别到但还没记账 */
+.pending-card { border: 1px solid #f0c674; background: #fffaf0; }
+.pending-card .card-head h2::after {
+  content: "未记账"; margin-left: 8px; font-size: 11px; font-weight: 500;
+  color: #a8760f; background: #fdefd2; padding: 2px 6px; border-radius: 6px; vertical-align: middle;
+}
 
 /* ---------------- 注册 ---------------- */
 .field { margin: 12px 0; }
