@@ -48,6 +48,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swRealtime: Switch
     private lateinit var btnLoop: Button
     private lateinit var btnGrow: Button
+    private lateinit var pendingText: TextView
+    private lateinit var pendingBar: View
+    private lateinit var btnConfirm: Button
+    private lateinit var btnConfirmAll: Button
+    private lateinit var btnDrop: Button
 
     private var imageCapture: ImageCapture? = null
     private var analysis: ImageAnalysis? = null
@@ -74,6 +79,11 @@ class MainActivity : AppCompatActivity() {
     private val cartCount = LinkedHashMap<String, Int>()
     private val cartSku = HashMap<String, Sku>()
 
+    /** 待确认：识别已经稳定，但还没记账——必须人点“确认入单”才进购物车 */
+    private data class Pending(val skuId: String, val name: String, val price: Double, var count: Int, val score: Float)
+
+    private val pending = ArrayList<Pending>()
+
     private val galleryLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) loadFromUri(uri)
     }
@@ -95,6 +105,20 @@ class MainActivity : AppCompatActivity() {
         swRealtime = findViewById(R.id.swRealtime)
         btnLoop = findViewById(R.id.btnLoop)
         btnGrow = findViewById(R.id.btnGrow)
+        pendingText = findViewById(R.id.pendingText)
+        pendingBar = findViewById(R.id.pendingBar)
+        btnConfirm = findViewById(R.id.btnConfirm)
+        btnConfirmAll = findViewById(R.id.btnConfirmAll)
+        btnDrop = findViewById(R.id.btnDrop)
+
+        btnConfirm.setOnClickListener { pickPending() }
+        btnConfirmAll.setOnClickListener { commitPending(pending.toList()) }
+        btnDrop.setOnClickListener {
+            pending.clear()
+            renderPending()
+            renderCart()
+            Toast.makeText(this, "已清空待确认，不计账", Toast.LENGTH_SHORT).show()
+        }
 
         btnShoot.setOnClickListener { takePhoto() }
         btnGallery.setOnClickListener { galleryLauncher.launch("image/*") }
@@ -106,7 +130,8 @@ class MainActivity : AppCompatActivity() {
             realtimeOn = checked
             if (checked) {
                 tracks.clear(); cartCount.clear(); cartSku.clear(); frameCount = 0
-                status.text = "实时识别已开：把商品一件件放进画面，同一件只记一次"
+                pending.clear(); renderPending(); renderCart()
+                status.text = "实时识别已开：商品放进画面，稳定 3 帧进“待确认”，点确认才记账"
             } else {
                 status.text = "实时识别已关"
             }
@@ -196,25 +221,34 @@ class MainActivity : AppCompatActivity() {
         processRealtimeFrame(bmp)
     }
 
-    /** 一张实时帧：识别 → 轨迹去重 → 新确认的落库 → 画面框与列表 */
+    /** 一张实时帧：识别 → 轨迹去重 → 稳定件进"待确认"（不再自动记账）→ 画面框与列表 */
     private fun processRealtimeFrame(bmp: Bitmap) {
         val e = engine ?: return
         val (hits, ms) = e.recognizeRealtime(bmp)
         frameCount++
         val confirmed = updateTracks(hits)
-        for (t in confirmed) {
-            store.addRecord(t.skuId, t.name, t.price, 0f, "realtime")
-            cartSku[t.skuId] = Sku(t.skuId, t.name, t.price, "")
-            cartCount[t.skuId] = (cartCount[t.skuId] ?: 0) + 1
-        }
         val drawn = drawBoxesOn(bmp, tracks, hits)
+        // 待确认列表只在主线程改，避免识别线程和确认按钮并发改同一个 List
         runOnUiThread {
+            for (t in confirmed) addPendingLocked(t)
             lastFrame = bmp
             lastHits = hits
             resultImage.setImageBitmap(drawn)
             resultImage.visibility = View.VISIBLE
-            status.text = "实时第 $frameCount 帧：${hits.size} 件 / 已记 ${cartCount.values.sum()} 件 / ${ms}ms"
+            status.text = "实时第 $frameCount 帧：${hits.size} 件 / 待确认 ${pending.sumOf { it.count }} 件" +
+                " / 已记 ${cartCount.values.sum()} 件 / ${ms}ms"
+            renderPending()
             renderCart()
+        }
+    }
+
+    /** 识别稳定的商品先进待确认区，人点确认才记账（必须在主线程调用） */
+    private fun addPendingLocked(t: Track) {
+        val old = pending.firstOrNull { it.skuId == t.skuId }
+        if (old != null) {
+            old.count += 1
+        } else {
+            pending.add(Pending(t.skuId, t.name, t.price, 1, t.best))
         }
     }
 
@@ -271,9 +305,9 @@ class MainActivity : AppCompatActivity() {
             textSize = max(20f, out.width / 34f); color = Color.WHITE
         }
         for (t in ts) {
-            p.color = if (t.added) Color.rgb(46, 204, 113) else Color.rgb(241, 196, 15)
+            p.color = if (t.added) Color.rgb(241, 196, 15) else Color.rgb(149, 165, 166)
             c.drawRect(t.box, p)
-            c.drawText(if (t.added) "已记" else "…${t.seen}", t.box.left + stroke * 2, max(tp.textSize, t.box.top + tp.textSize), tp)
+            c.drawText(if (t.added) "待确认" else "…${t.seen}", t.box.left + stroke * 2, max(tp.textSize, t.box.top + tp.textSize), tp)
         }
         for (h in hits) {
             if (!h.matched) {
@@ -290,7 +324,7 @@ class MainActivity : AppCompatActivity() {
         val (n, sum) = if (::store.isInitialized) store.todaySummary() else Pair(0, 0.0)
         sb.append("今日已记：$n 件  ¥%.2f\n".format(sum))
         if (cartCount.isEmpty()) {
-            sb.append("购物车空：把商品放进画面，稳定 3 帧自动入单\n")
+            sb.append("购物车空：把商品放进画面，稳定 3 帧进待确认，点“确认入单”才记账\n")
         } else {
             var i = 0
             for ((id, cnt) in cartCount) {
@@ -302,6 +336,66 @@ class MainActivity : AppCompatActivity() {
             sb.append("合计 ¥%.2f ｜ 样本库 %d 条\n".format(total, if (::store.isInitialized) store.rowCount else 0))
         }
         resultText.text = sb.toString()
+    }
+
+    /** 待确认区：识别到了但还没记账的那几件 */
+    private fun renderPending() {
+        if (pending.isEmpty()) {
+            pendingText.visibility = View.GONE
+            pendingBar.visibility = View.GONE
+            return
+        }
+        val sb = StringBuilder()
+        val n = pending.sumOf { it.count }
+        val money = pending.sumOf { it.price * it.count }
+        sb.append("待确认 $n 件  ¥%.2f（确认后才计入今日）\n".format(money))
+        var i = 0
+        for (p in pending) {
+            i++
+            sb.append("%d. %s ×%d  ¥%.2f  %.2f\n".format(i, p.name, p.count, p.price * p.count, p.score))
+        }
+        pendingText.text = sb.toString().trimEnd()
+        pendingText.visibility = View.VISIBLE
+        pendingBar.visibility = View.VISIBLE
+    }
+
+    /** 逐条/多选确认：弹一个带勾选的清单，勾上的才记账 */
+    private fun pickPending() {
+        if (pending.isEmpty()) {
+            Toast.makeText(this, "没有待确认的商品", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = pending.map {
+            "%s ×%d  ¥%.2f  (%.2f)".format(it.name, it.count, it.price * it.count, it.score)
+        }.toTypedArray()
+        val checked = BooleanArray(pending.size) { true }
+        AlertDialog.Builder(this)
+            .setTitle("勾选要计入今日的商品")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("计入") { _, _ ->
+                commitPending(pending.filterIndexed { i, _ -> checked[i] })
+            }
+            .setNeutralButton("全部清空") { _, _ ->
+                pending.clear(); renderPending(); renderCart()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 真正记账：写记录 + 进购物车 + 从待确认里移除 */
+    private fun commitPending(items: List<Pending>) {
+        if (items.isEmpty()) {
+            pending.clear(); renderPending(); renderCart(); return
+        }
+        for (p in items) {
+            for (k in 0 until p.count) store.addRecord(p.skuId, p.name, p.price, 0f, "realtime")
+            cartSku[p.skuId] = Sku(p.skuId, p.name, p.price, "")
+            cartCount[p.skuId] = (cartCount[p.skuId] ?: 0) + p.count
+        }
+        pending.removeAll { p -> items.any { it.skuId == p.skuId } }
+        renderPending()
+        renderCart()
+        Toast.makeText(this, "已计入 ${items.sumOf { it.count }} 件", Toast.LENGTH_SHORT).show()
     }
 
     // ---------------- 采集样本（把当前这件记进本地库） ----------------
@@ -492,6 +586,8 @@ class MainActivity : AppCompatActivity() {
         tracks.clear()
         cartCount.clear()
         cartSku.clear()
+        pending.clear()
+        renderPending()
         frameCount = 0
         status.text = "把商品放到画面里，按“拍照识别”，或打开“实时识别”"
     }
