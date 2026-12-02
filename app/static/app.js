@@ -284,14 +284,17 @@
     if (cv.width !== res.w || cv.height !== res.h) { cv.width = res.w; cv.height = res.h; }
     const ctx = cv.getContext("2d");
     ctx.clearRect(0, 0, cv.width, cv.height);
-    const s = cv.width / 960;                 // 线宽/字号随分辨率缩放
+    const s = cv.width / 1280;                // 线宽/字号随分辨率缩放
     const fs = Math.max(16, Math.round(24 * s));
+    const bh = fs + 9 * s;
+    const placed = [];                        // 已经画过的标签矩形，避免并排时互相压字
 
     live.tracks.filter((t) => t.hits >= 2).forEach((t) => {
       const [x0, y0, x1, y1] = t.bbox;
       const thr = (state.health && state.health.threshold) || 0.62;
-      const weak = t.item.status === "matched" && (t.item.score || 0) < thr;
-      const ok = t.item.status === "matched" && !weak;
+      // 已经进待确认的件，说明它曾在更清楚的一帧达到过阈值，不要因为当前这帧糊了就标“把握不足”
+      const weak = !t.added && t.item.status === "matched" && (t.item.score || 0) < thr;
+      const ok = t.added || (t.item.status === "matched" && !weak);
       const color = weak ? "#f2994a" : (ok ? (t.added ? "#f5b942" : "#8fe3b6") : "#ff6b6b");
       ctx.lineWidth = Math.max(2, 4 * s);
       ctx.strokeStyle = color;
@@ -301,14 +304,20 @@
       const label = weak ? "把握不足" : (ok ? (short + (t.added ? " 待确认" : " …")) : "未注册");
       ctx.font = "600 " + fs + "px 'Microsoft YaHei', sans-serif";
       const tw = ctx.measureText(label).width;
-      const bh = fs + 9 * s;
-      // 标签居中画在框下方，名字已截断，并排时不互相压字
+      const bw = tw + 14 * s;
+      // 标签优先画在框下方；与已画的标签重叠就整体下移，贴底了再翻到框上方
       let by = y1 + 5 * s;
       if (by + bh > cv.height) by = Math.max(0, y0 - bh - 5 * s);
-      let bx = (x0 + x1) / 2 - (tw + 14 * s) / 2;
-      bx = Math.max(2, Math.min(cv.width - tw - 16 * s, bx));
+      let bx = Math.max(2, Math.min(cv.width - bw - 2, (x0 + x1) / 2 - bw / 2));
+      for (let k = 0; k < 6; k++) {
+        const hit = placed.some((r) => bx < r[2] && bx + bw > r[0] && by < r[3] && by + bh > r[1]);
+        if (!hit) break;
+        by += bh + 3 * s;
+        if (by + bh > cv.height) { by = Math.max(0, y0 - (k + 1) * (bh + 3 * s) - 5 * s); }
+      }
+      placed.push([bx, by, bx + bw, by + bh]);
       ctx.fillStyle = ok ? (t.added ? "rgba(200,140,20,.92)" : "rgba(22,120,86,.72)") : "rgba(200,60,60,.9)";
-      ctx.fillRect(bx, by, tw + 14 * s, bh);
+      ctx.fillRect(bx, by, bw, bh);
       ctx.fillStyle = "#fff";
       ctx.fillText(label, bx + 7 * s, by + fs + 1 * s);
     });
