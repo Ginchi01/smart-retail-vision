@@ -125,8 +125,10 @@ class FeatureDB:
 
     # 同分决胜头（2026-12-01 强化）：用库里的样本训一个 one-hot 岭回归，只在 kNN 判不出时用
     HEAD_LAMBDA = 1.0          # 岭回归系数（离线扫过 1/2/4，1 最稳）
-    HEAD_MIN_CONF = 0.20       # 头最高分下限（目录外商品实测 ≤0.211，正常商品 5% 分位 0.262）
-    HEAD_MIN_MARGIN = 0.08     # 头 top1-top2 下限（目录外商品实测 ≤0.044）
+    # 2026-12-03：换 v3b 检测器后重测，目录外“旺旺雪饼整箱”把头顶到 0.214/0.081，
+    # 恰好从 0.20/0.08 的老门限钻过去；门限按新实测上移，救回来的真样本实测都 ≥0.229/0.089。
+    HEAD_MIN_CONF = 0.22       # 头最高分下限（目录外商品实测 ≤0.214，正常商品 5% 分位 0.262）
+    HEAD_MIN_MARGIN = 0.085    # 头 top1-top2 下限（目录外商品实测 ≤0.081）
     HEAD_MIN_SAMPLES = 3       # 该 SKU 少于 3 条样本时不信任头
     HEAD_MIN_KNN = 0.45        # kNN 分数太低的样本不救（避免把噪声硬拗成商品）
 
@@ -238,13 +240,18 @@ class FeatureDB:
 
     # ---------- 比对 ----------
     def match(self, query, topk=5, threshold=0.62, min_votes=2, margin_min=0.03,
-              margin_high_score=1.0, margin_high=0.0):
+              margin_high_score=1.0, margin_high=0.0,
+              margin_low_score=0.78, margin_low=0.05):
         """返回 {sku_id, name, score, votes, margin, candidates}；未通过阈值/领先幅度时 status='unknown'。
 
         margin_min：top1 分数必须领先 top2 至少这么多，否则说明“几个 SKU 长得一样”，
         宁可判 unknown 让用户确认，也不要把最像的那个直接入单。
         margin_high_score / margin_high：如果 top1 分数已经很高（≥ margin_high_score），
         可以放宽到 margin_high 的领先幅度就放行（默认关闭，需实测串货率后再开）。
+        margin_low_score / margin_low：分数不高时（< margin_low_score）要求更大的领先幅度。
+        线上压测发现：伊利整箱→安慕希 0.777/0.031、旺旺雪饼箱→好丽友 0.647/0.039 这类
+        “长得像的目录外商品”会以 0.03~0.04 的微弱领先被放行，等于扣错钱；而真商品
+        分数普遍在 0.80 以上，所以让“低分”这一档多让出一点领先幅度，代价最小。
         """
         q = np.asarray(query, np.float32).ravel()
         q = q / (np.linalg.norm(q) + 1e-8)
@@ -286,14 +293,18 @@ class FeatureDB:
         # margin 用全库 SKU 排名算：top1 SKU 的最高分 - 第二 SKU 的最高分
         second = full[1][1] if len(full) > 1 else 0.0
         margin = best["score"] - second
+        # 分数不高时提高领先幅度要求：同分近邻里选“最像的那个”很容易是隔壁 SKU
+        need_margin = margin_min
+        if margin_min > 0 and best["score"] < margin_low_score:
+            need_margin = max(margin_min, margin_low)
         passed = best["score"] >= threshold
-        if passed and margin_min > 0 and margin < margin_min:
+        if passed and need_margin > 0 and margin < need_margin:
             # 分不出高下，不给结论；除非分数已经高到“基本确定是这件”
             if not (best["score"] >= margin_high_score and margin >= margin_high):
                 passed = False
         if min_votes > 1 and best["votes"] < min_votes:
             # 只命中一次但分数很高时仍然接受（单商品近距离拍摄的常见情况）
-            passed = best["score"] >= max(threshold, 0.8) and margin >= margin_min
+            passed = best["score"] >= max(threshold, 0.8) and margin >= need_margin
 
         # ---- 同分决胜：kNN 判不出，但线性头非常肯定 → 放行 ----
         # (a) 头与 kNN 第一名一致；(b) kNN 前两名几乎并列时，采用头的改判（近邻并列仲裁）
